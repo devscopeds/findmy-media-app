@@ -245,14 +245,16 @@ class AppSidebar extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              isProcessing ? 'Processing ($activeWorkers)' : 'Worker Idle',
+                              isProcessing
+                                  ? 'Processing ($activeWorkers)'
+                                  : 'Worker Idle',
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.small.copyWith(
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
                             Text(
-                              '${_fmtInt(completedCount)} done • ${_fmtInt(remainingCount)} left',
+                              '${_fmtInt(completedCount)} processed • ${_fmtInt(remainingCount)} to sync',
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.muted.copyWith(
                                 fontSize: 11,

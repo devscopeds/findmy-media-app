@@ -7,8 +7,10 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../core/database/database_service.dart';
+import '../core/storage/storage_service.dart';
 import '../models/media_service_id.dart';
 import '../models/processing_config.dart';
+import '../models/service_state.dart';
 import 'image_processing/native_image_processor.dart';
 import 'image_processing/seo_naming.dart';
 import 'production_media_reader.dart';
@@ -85,6 +87,48 @@ typedef DesktopBatchItem = ({MediaFeed feed, MediaReportRecord record});
 class DesktopImageRuns {
   DesktopImageRuns(this.database);
   final DatabaseService database;
+
+  String get _lastRunnerPath =>
+      p.join(database.workspace.dataDir, 'desktop-last-run.json');
+
+  Future<DesktopRunnerStats?> readLastRunner() async {
+    if (database.inMemory) return null;
+    try {
+      final data = jsonDecode(await File(_lastRunnerPath).readAsString());
+      if (data
+          case {
+            'images': final int images,
+            'retries': final int retries,
+            'elapsedMicros': final int elapsed,
+          }
+          when images >= 0 && retries >= 0 && elapsed >= 0) {
+        return (
+          images: images,
+          retries: retries,
+          elapsed: Duration(microseconds: elapsed),
+        );
+      }
+    } on FileSystemException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+    return null;
+  }
+
+  Future<void> saveLastRunner(DesktopRunnerStats stats) async {
+    if (database.inMemory) return;
+    await const StorageService().writeBytesAtomic(
+      _lastRunnerPath,
+      utf8.encode(
+        jsonEncode({
+          'images': stats.images,
+          'retries': stats.retries,
+          'elapsedMicros': stats.elapsed.inMicroseconds,
+        }),
+      ),
+    );
+  }
 
   static String keyFor(MediaFeed feed, MediaReportRecord record) => sha256
       .convert(
@@ -410,6 +454,7 @@ class DesktopImageRuns {
 
   Future<void> returnUnverifiedRuns({
     bool previouslyReturnedOnly = false,
+    bool includeVerified = false,
   }) async {
     final lock = await tryLockProcessing();
     if (lock == null) {
@@ -426,7 +471,8 @@ class DesktopImageRuns {
               OR (r.status = 'Pending' AND r.outputs <> '{}')
               ${previouslyReturnedOnly ? '' : '''
               OR (r.status = 'Processed locally' AND EXISTS (
-                SELECT 1 FROM json_each(r.outputs) output WHERE NOT $_verifiedOutput
+                SELECT 1 FROM json_each(r.outputs) output
+                WHERE ${includeVerified ? '1 = 1' : 'NOT $_verifiedOutput'}
               ))
               '''}
             )
@@ -463,6 +509,7 @@ class DesktopImageRuns {
               'status': 'Pending',
               'error': null,
               'outputs': '{}',
+              'media_ids': '{}',
               'updated_at': DateTime.now().toUtc().toIso8601String(),
             },
             where: 'origin = ? AND key = ?',
@@ -480,7 +527,7 @@ class DesktopImageRuns {
     final uploads = Directory(root);
     if (mediaIds.isEmpty || !await uploads.exists()) return;
     final desktopArchive = RegExp(
-      r'^(?:pool-[a-f0-9]{16}-\d+|sync-[a-f0-9]{16})$',
+      r'^(?:pool-[a-f0-9]{16}-\d+|sync-[a-f0-9]{16}|sync-archive)$',
     );
     await for (final entry in uploads.list(followLinks: false)) {
       if (entry is! Directory ||
@@ -525,6 +572,7 @@ class DesktopImageRuns {
     required ProcessingConfig config,
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
+    void Function()? onImageProcessed,
   }) async {
     final db = await database.database;
     final key = keyFor(feed, record);
@@ -538,8 +586,12 @@ class DesktopImageRuns {
         previous?.status == 'Synced to production') {
       return;
     }
-    final mediaIds = previous?.mediaIds ?? <String, String>{};
-    final outputs = previous?.outputs ?? <String, List<dynamic>>{};
+    final reuseCheckpoint = previous?.status != 'Pending';
+    final mediaIds =
+        (reuseCheckpoint ? previous?.mediaIds : null) ?? <String, String>{};
+    final outputs =
+        (reuseCheckpoint ? previous?.outputs : null) ??
+        <String, List<dynamic>>{};
     final title = record.listingSlug.isEmpty
         ? 'Listing ${record.listingId}'
         : record.listingSlug.replaceAll('-', ' ');
@@ -633,6 +685,7 @@ class DesktopImageRuns {
           if (await original.exists()) await original.delete();
         }
         await save('Processing');
+        onImageProcessed?.call();
       }
       await save('Processed locally');
     } on ProductionMediaException catch (error) {

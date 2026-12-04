@@ -16,6 +16,7 @@ import 'package:media_service_app/main.dart';
 import 'package:media_service_app/widgets/top_header.dart';
 import 'package:media_service_app/models/device_info.dart';
 import 'package:media_service_app/models/processing_config.dart';
+import 'package:media_service_app/models/service_state.dart';
 import 'package:media_service_app/services/config_persistence_service.dart';
 import 'package:media_service_app/services/device_info_service.dart';
 import 'package:media_service_app/services/media_processing_engine.dart';
@@ -229,6 +230,7 @@ class _BatchRuns extends DesktopImageRuns {
     required ProcessingConfig config,
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
+    void Function()? onImageProcessed,
   }) async {
     started.add(record.sourceId);
     if (saved.first.record.sourceId != record.sourceId || paused()) {
@@ -760,18 +762,22 @@ void main() {
         'media_ids': '{}',
       }),
     );
+    DesktopRunnerStats? lastRunner;
     Widget screen({List<BucketItem> items = const [], bool stopping = false}) =>
         ShadApp(
           home: DashboardPage(
             config: ProcessingConfig.defaults(2),
             deviceInfo: null,
             bucket: items,
+            readyToSync: 40,
+            lastRunner: lastRunner,
             isProcessing: items.isNotEmpty,
             isStopping: stopping,
           ),
         );
     await tester.pumpWidget(screen());
-    expect(find.text('Expected images'), findsOneWidget);
+    expect(find.text('Images ready to sync'), findsOneWidget);
+    expect(find.text('40'), findsOneWidget);
     expect(find.text('Images left'), findsNothing);
     expect(
       find.text('Select a listing in Media or click Start.'),
@@ -783,11 +789,15 @@ void main() {
     expect(find.text('2 of 5 images processed on this device'), findsOneWidget);
     await tester.pumpWidget(screen(items: [active], stopping: true));
     expect(find.text('Stopping after current bucket'), findsOneWidget);
+    lastRunner = (images: 40, retries: 1, elapsed: const Duration(minutes: 2));
+    await tester.pumpWidget(screen());
+    expect(find.textContaining('20.0 images/min'), findsOneWidget);
   });
 
   testWidgets('Settings shows active sync progress and the outcome', (
     tester,
   ) async {
+    var reverted = false;
     final pool = DesktopSyncPool(_BatchRuns())
       ..syncing = true
       ..syncTotal = 5
@@ -798,6 +808,7 @@ void main() {
         config: ProcessingConfig.defaults(2),
         onConfigChanged: (_) {},
         uploadPool: pool,
+        onRevertProcessing: () => reverted = true,
       ),
     );
     await tester.pumpWidget(screen());
@@ -817,6 +828,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<ShadProgress>(progress).value, 1);
     expect(find.text('5 / 5 images confirmed by production'), findsOneWidget);
+    pool.pending = 40;
+    await tester.pumpWidget(screen());
+    final syncButton = find.widgetWithText(ShadButton, 'Sync now');
+    expect(tester.widget<ShadButton>(syncButton).enabled, isTrue);
+    await tester.tap(find.text('Revert processing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Revert local processing?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ShadButton, 'Revert processing').last);
+    await tester.pumpAndSettle();
+    expect(reverted, isTrue);
   });
 
   testWidgets(

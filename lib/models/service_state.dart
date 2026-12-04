@@ -56,31 +56,31 @@ class MediaAsset {
 
 class ServiceData {
   static List<LogEntry> initialLogs() => const [
-        LogEntry(
-          time: '2026-12-01 09:24:18',
-          level: LogLevel.info,
-          event: 'Job claimed',
-          jobId: '#FM-2048',
-        ),
-        LogEntry(
-          time: '2026-12-01 09:24:41',
-          level: LogLevel.info,
-          event: 'Image encoded (2048_03.jpg -> 1600w, 800w, 400w)',
-          jobId: '#FM-2048',
-        ),
-        LogEntry(
-          time: '2026-12-01 09:24:58',
-          level: LogLevel.info,
-          event: 'Upload receipt verified (3/5)',
-          jobId: '#FM-2048',
-        ),
-        LogEntry(
-          time: '2026-12-01 09:25:12',
-          level: LogLevel.warn,
-          event: 'Source URL expired — retry scheduled (attempt 2/3)',
-          jobId: '#FM-2048',
-        ),
-      ];
+    LogEntry(
+      time: '2026-12-01 09:24:18',
+      level: LogLevel.info,
+      event: 'Job claimed',
+      jobId: '#FM-2048',
+    ),
+    LogEntry(
+      time: '2026-12-01 09:24:41',
+      level: LogLevel.info,
+      event: 'Image encoded (2048_03.jpg -> 1600w, 800w, 400w)',
+      jobId: '#FM-2048',
+    ),
+    LogEntry(
+      time: '2026-12-01 09:24:58',
+      level: LogLevel.info,
+      event: 'Upload receipt verified (3/5)',
+      jobId: '#FM-2048',
+    ),
+    LogEntry(
+      time: '2026-12-01 09:25:12',
+      level: LogLevel.warn,
+      event: 'Source URL expired — retry scheduled (attempt 2/3)',
+      jobId: '#FM-2048',
+    ),
+  ];
 
   static List<MediaAsset> initialMedia() {
     final queueSeeds = [
@@ -244,3 +244,5 @@ class ServiceData {
     return list;
   }
 }
+
+typedef DesktopRunnerStats = ({int images, int retries, Duration elapsed});

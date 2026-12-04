@@ -19,7 +19,7 @@ class SettingsPage extends StatelessWidget {
     this.storageBreakdown = const {},
     this.onRefreshStorage,
     this.uploadPool,
-    this.onReturnUnverified,
+    this.onRevertProcessing,
     this.neonSync,
     this.onConnectNeon,
     this.onSyncNeon,
@@ -33,11 +33,34 @@ class SettingsPage extends StatelessWidget {
   final Map<String, int> storageBreakdown;
   final VoidCallback? onRefreshStorage;
   final DesktopSyncPool? uploadPool;
-  final VoidCallback? onReturnUnverified;
+  final VoidCallback? onRevertProcessing;
   final NeonSyncService? neonSync;
   final Future<void> Function(String url)? onConnectNeon;
   final VoidCallback? onSyncNeon;
   final VoidCallback? onDisconnectNeon;
+
+  Future<void> _confirmRevert(BuildContext context) async {
+    final confirm = await showShadDialog<bool>(
+      context: context,
+      builder: (context) => ShadDialog(
+        title: const Text('Revert local processing?'),
+        description: const Text(
+          'Unsynced listings will return to Media. Their local variants and ZIPs will be discarded. Published images will stay in production.',
+        ),
+        actions: [
+          ShadButton.outline(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          ShadButton.destructive(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Revert processing'),
+          ),
+        ],
+      ),
+    );
+    if (confirm == true && context.mounted) onRevertProcessing?.call();
+  }
 
   Future<void> _showPool(BuildContext context, DesktopSyncPool pool) async {
     final items = await pool.items();
@@ -111,7 +134,7 @@ class SettingsPage extends StatelessWidget {
               Text(
                 pool?.canPublish == true
                     ? 'Sync runs automatically at 1,000 images. Sync now also sends a smaller batch.'
-                    : 'Production publishing is unavailable.',
+                    : 'Sync now checks whether production accepts a single ZIP.',
                 style: theme.textTheme.muted,
               ),
               if ((pool?.unverified ?? 0) > 0) ...[
@@ -154,19 +177,24 @@ class SettingsPage extends StatelessWidget {
                 children: [
                   ShadButton(
                     enabled:
-                        pool?.canPublish == true &&
                         pool?.syncing == false &&
+                        pool?.reverting == false &&
                         (pool?.pending ?? 0) > 0,
                     onPressed: pool?.syncNow,
                     child: Text(
                       pool?.syncing == true ? 'Syncing…' : 'Sync now',
                     ),
                   ),
-                  if ((pool?.unverified ?? 0) > 0)
-                    ShadButton.ghost(
-                      onPressed: onReturnUnverified,
-                      child: const Text('Return unverified to Media'),
-                    ),
+                  ShadButton.outline(
+                    onPressed:
+                        onRevertProcessing != null &&
+                            pool?.syncing == false &&
+                            pool?.reverting == false &&
+                            ((pool?.pending ?? 0) + (pool?.unverified ?? 0)) > 0
+                        ? () => _confirmRevert(context)
+                        : null,
+                    child: const Text('Revert processing'),
+                  ),
                   ShadButton.outline(
                     onPressed: (pool?.pending ?? 0) > 0
                         ? () => _showPool(context, pool!)
@@ -676,10 +704,7 @@ class _NeonDbCardState extends State<_NeonDbCard> {
               ),
               if (neon.error != null) ...[
                 const SizedBox(height: 8),
-                Text(
-                  neon.error!,
-                  style: TextStyle(color: colors.destructive),
-                ),
+                Text(neon.error!, style: TextStyle(color: colors.destructive)),
               ] else if (neon.statusMessage != null) ...[
                 const SizedBox(height: 8),
                 Text(neon.statusMessage!, style: theme.textTheme.muted),

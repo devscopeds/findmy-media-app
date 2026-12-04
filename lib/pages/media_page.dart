@@ -10,6 +10,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../services/production_media_reader.dart';
 import '../services/desktop_image_runs.dart';
 import '../models/processing_config.dart';
+import '../models/service_state.dart';
 import 'bucket_page.dart';
 
 class MediaPage extends StatefulWidget {
@@ -25,6 +26,7 @@ class MediaPage extends StatefulWidget {
     this.onApiIssue,
     this.onBucketChanged,
     this.onBucketItemsChanged,
+    this.onRunnerFinished,
     this.runs,
     this.config,
     this.reader,
@@ -40,6 +42,7 @@ class MediaPage extends StatefulWidget {
   final ValueChanged<String>? onApiIssue;
   final void Function(bool running, int active, bool stopping)? onBucketChanged;
   final ValueChanged<List<BucketItem>>? onBucketItemsChanged;
+  final ValueChanged<DesktopRunnerStats>? onRunnerFinished;
   final DesktopImageRuns? runs;
   final ProcessingConfig? config;
   final ProductionMediaReader? reader;
@@ -295,6 +298,10 @@ class MediaPageState extends State<MediaPage> {
       }
     }
 
+    final processingTime = Stopwatch();
+    var attempted = false;
+    var processedImages = 0;
+    var retryListings = 0;
     RandomAccessFile? processingLock;
     try {
       processingLock = await runs.tryLockProcessing();
@@ -436,26 +443,38 @@ class MediaPageState extends State<MediaPage> {
             });
             widget.onBucketChanged?.call(true, _bucketSize, _stopRequested);
             _emitBucketItems(bucket, activeKey: key);
-            await runs.process(
-              reader: _reader,
-              feed: item.feed,
-              record: item.record,
-              config: config,
-              paused: () =>
-                  !mounted ||
-                  (_manualRun && _pauseRequested && !_stopRequested),
-              onChanged: (run) {
-                if (mounted) {
-                  setState(() => _runs[run.key] = run);
-                  if (run.status == 'Processed locally' ||
-                      run.status == 'Retry needed') {
-                    widget.onRunSettled?.call(run);
+            attempted = true;
+            processingTime.start();
+            try {
+              await runs.process(
+                reader: _reader,
+                feed: item.feed,
+                record: item.record,
+                config: config,
+                paused: () =>
+                    !mounted ||
+                    (_manualRun && _pauseRequested && !_stopRequested),
+                onImageProcessed: () {
+                  processedImages++;
+                },
+                onChanged: (run) {
+                  if (run.status == 'Retry needed' || run.status == 'Waiting') {
+                    retryListings++;
                   }
-                  _notifyLocalCompleted();
-                  _emitBucketItems(bucket, activeKey: key);
-                }
-              },
-            );
+                  if (mounted) {
+                    setState(() => _runs[run.key] = run);
+                    if (run.status == 'Processed locally' ||
+                        run.status == 'Retry needed') {
+                      widget.onRunSettled?.call(run);
+                    }
+                    _notifyLocalCompleted();
+                    _emitBucketItems(bucket, activeKey: key);
+                  }
+                },
+              );
+            } finally {
+              processingTime.stop();
+            }
             if (!mounted) return;
             if (_manualRun && _pauseRequested && !_stopRequested) break;
             bucket.removeAt(0);
@@ -505,6 +524,13 @@ class MediaPageState extends State<MediaPage> {
           _stopRequested = false;
           _bucketSize = 0;
         });
+        if (attempted) {
+          widget.onRunnerFinished?.call((
+            images: processedImages,
+            retries: retryListings,
+            elapsed: processingTime.elapsed,
+          ));
+        }
         widget.onBucketChanged?.call(false, 0, false);
         _emitBucketItems(const []);
         if (_refreshListingsAfterBatch && _authenticated) {

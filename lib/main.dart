@@ -329,6 +329,8 @@ class _MainShellState extends State<MainShell> {
   bool _bucketStopping = false;
   int _bucketActive = 0;
   int _localCompleted = 0;
+  DesktopRunnerStats? _lastRunner;
+  bool _reverting = false;
   List<BucketItem> _bucketItems = const [];
   MediaTotals? _mediaTotals;
 
@@ -343,6 +345,13 @@ class _MainShellState extends State<MainShell> {
   void initState() {
     super.initState();
     widget.uploadPool.addListener(_poolChanged);
+    unawaited(
+      widget.desktopRuns.readLastRunner().then((stats) {
+        if (mounted && _lastRunner == null && stats != null) {
+          setState(() => _lastRunner = stats);
+        }
+      }),
+    );
     widget.neonSync?.addListener(_neonChanged);
   }
 
@@ -471,8 +480,7 @@ class _MainShellState extends State<MainShell> {
             ValueListenableBuilder<EngineSnapshot>(
               valueListenable: widget.engine.state,
               builder: (context, snapshot, _) {
-                final remaining = _mediaTotals?.left ?? 0;
-                final totalForBar = _localCompleted + remaining;
+                final remaining = widget.uploadPool.pending;
                 return AppSidebar(
                   selectedIndex: _visibleIndex,
                   settingsOnly: _needsCloudDb,
@@ -481,9 +489,10 @@ class _MainShellState extends State<MainShell> {
                       : snapshot.activeWorkerCount,
                   completedCount: _localCompleted,
                   remainingCount: remaining,
-                  progress: totalForBar > 0
-                      ? (_localCompleted / totalForBar).clamp(0.0, 1.0)
-                      : 0,
+                  progress: (remaining / DesktopSyncPool.capacity).clamp(
+                    0.0,
+                    1.0,
+                  ),
                   isProcessing:
                       _bucketRunning || snapshot.status == WorkerStatus.running,
                   bucketCount: _bucketItems.length,
@@ -589,6 +598,8 @@ class _MainShellState extends State<MainShell> {
                                     config: widget.config,
                                     syncState: syncState,
                                     mediaTotals: _mediaTotals,
+                                    readyToSync: widget.uploadPool.pending,
+                                    lastRunner: _lastRunner,
                                     logs: widget.uploadPool.logs,
                                     bucket: _bucketItems,
                                     isProcessing: _bucketRunning,
@@ -635,14 +646,22 @@ class _MainShellState extends State<MainShell> {
                                         unawaited(widget.onDisconnectNeon!());
                                       }
                                     },
-                                    onReturnUnverified:
+                                    onRevertProcessing:
                                         _bucketRunning ||
-                                            widget.uploadPool.syncing
+                                            widget.uploadPool.syncing ||
+                                            _reverting
                                         ? null
                                         : () async {
+                                            if (_bucketRunning ||
+                                                widget.uploadPool.syncing ||
+                                                _reverting) {
+                                              return;
+                                            }
+                                            setState(() => _reverting = true);
                                             try {
-                                              await widget.desktopRuns
-                                                  .returnUnverifiedRuns();
+                                              await widget.uploadPool
+                                                  .revertProcessing();
+                                              await widget.onSyncNeon?.call();
                                               await Future.wait([
                                                 widget.uploadPool.refresh(),
                                                 widget.onRefreshStorage(),
@@ -655,13 +674,19 @@ class _MainShellState extends State<MainShell> {
                                               ShadToaster.of(context).show(
                                                 const ShadToast(
                                                   title: Text(
-                                                    'Return incomplete',
+                                                    'Revert incomplete',
                                                   ),
                                                   description: Text(
                                                     'Could not clear the local files. Close other app instances and try again.',
                                                   ),
                                                 ),
                                               );
+                                            } finally {
+                                              if (mounted) {
+                                                setState(
+                                                  () => _reverting = false,
+                                                );
+                                              }
                                             }
                                           },
                                     config: widget.config,
@@ -724,6 +749,14 @@ class _MainShellState extends State<MainShell> {
                                 _bucketActive = active;
                                 _bucketStopping = stopping;
                               });
+                            }
+                          },
+                          onRunnerFinished: (stats) async {
+                            if (mounted) setState(() => _lastRunner = stats);
+                            try {
+                              await widget.desktopRuns.saveLastRunner(stats);
+                            } on FileSystemException {
+                              // Keep the current measurement visible if the workspace is unavailable.
                             }
                           },
                           onBucketItemsChanged: (items) {

@@ -28,6 +28,7 @@ class DesktopSyncPool extends ChangeNotifier {
   int pending = 0;
   int unverified = 0;
   bool syncing = false;
+  bool reverting = false;
   ProductionMediaReader? publisher;
   bool get canPublish => publisher?.canPublishArchive == true;
   int syncedImages = 0;
@@ -162,6 +163,23 @@ class DesktopSyncPool extends ChangeNotifier {
     if (pending >= capacity && canPublish) await syncNow();
   }
 
+  Future<void> revertProcessing() async {
+    if (syncing || reverting || _disposed) return;
+    reverting = true;
+    _changed();
+    try {
+      await runs.returnUnverifiedRuns(includeVerified: true);
+      await refresh();
+      syncStatus = null;
+      syncTotal = 0;
+      syncedImages = 0;
+      syncFailed = false;
+    } finally {
+      reverting = false;
+      _changed();
+    }
+  }
+
   void _showSyncStatus(String message) {
     syncStatus = message;
     _changed();
@@ -169,7 +187,7 @@ class DesktopSyncPool extends ChangeNotifier {
 
   Future<void> syncNow() async {
     final reader = publisher;
-    if (syncing || _disposed || reader == null || !reader.canPublishArchive) {
+    if (syncing || reverting || _disposed || reader == null) {
       return;
     }
     syncing = true;
@@ -179,6 +197,15 @@ class DesktopSyncPool extends ChangeNotifier {
     _showSyncStatus('Checking images ready to sync…');
     var reference = '';
     try {
+      if (!reader.canPublishArchive) {
+        _showSyncStatus('Checking production sync availability…');
+        await reader.refreshCapabilities();
+        if (!reader.canPublishArchive) {
+          throw const ProductionMediaException(
+            'Production does not yet accept single-ZIP sync. Your images are still ready to upload.',
+          );
+        }
+      }
       await runs.requeueUnavailableOutputs();
       final images = await items();
       syncTotal = images.length;
@@ -250,22 +277,21 @@ class DesktopSyncPool extends ChangeNotifier {
           entry.key: entry.value.map((image) => image.mediaId).toList(),
       }, zip.sha256Digest);
       syncedImages = images.length;
-      await _refreshCounts();
-      if (syncedImages > 0) {
-        await record(
-          LogLevel.info,
-          'VPS publication verified and production attachments committed for $syncedImages images',
-          reference,
-        );
-      }
+      String? cleanupWarning;
       try {
         await File(zip.zipPath).delete();
       } on FileSystemException {
-        await record(
-          LogLevel.warn,
-          'The local ZIP could not be removed.',
-          reference,
-        );
+        cleanupWarning =
+            'Production committed. The local ZIP could not be removed.';
+      }
+      await _refreshCounts();
+      await record(
+        LogLevel.info,
+        'VPS publication verified and production attachments committed for $syncedImages images',
+        reference,
+      );
+      if (cleanupWarning != null) {
+        await record(LogLevel.warn, cleanupWarning, reference);
       }
       _showSyncStatus('Sync complete.');
     } on ProductionMediaException catch (error) {

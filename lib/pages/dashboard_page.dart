@@ -19,6 +19,8 @@ class DashboardPage extends StatelessWidget {
     this.isStopping = false,
     this.syncState,
     this.mediaTotals,
+    this.readyToSync = 0,
+    this.lastRunner,
     this.logs = const [],
   });
 
@@ -29,6 +31,8 @@ class DashboardPage extends StatelessWidget {
   final bool isStopping;
   final SyncStateSnapshot? syncState;
   final MediaTotals? mediaTotals;
+  final int readyToSync;
+  final DesktopRunnerStats? lastRunner;
   final List<LogEntry> logs;
 
   String _fmtInt(int n) {
@@ -74,8 +78,8 @@ class DashboardPage extends StatelessWidget {
         Expanded(
           child: _KpiCard(
             icon: LucideIcons.images,
-            label: 'Expected images',
-            value: value(totals?.total),
+            label: 'Images ready to sync',
+            value: _fmtInt(readyToSync),
           ),
         ),
       ],
@@ -131,12 +135,12 @@ class DashboardPage extends StatelessWidget {
             child: Text(status, style: theme.textTheme.large),
           ),
           const SizedBox(height: 6),
-          if (!isProcessing)
+          if (!isProcessing && lastRunner == null)
             Text(
               'Select a listing in Media or click Start.',
               style: theme.textTheme.muted,
-            )
-          else ...[
+            ),
+          if (isProcessing) ...[
             if (active != null)
               Text(
                 '${title?.isNotEmpty == true ? title : 'Listing'} · $listingId',
@@ -152,6 +156,16 @@ class DashboardPage extends StatelessWidget {
               value: progress,
               minHeight: 8,
               semanticsLabel: 'Current listing processing progress',
+            ),
+          ],
+          if (lastRunner case final stats?) ...[
+            if (isProcessing) const SizedBox(height: 12),
+            Text(
+              'Last run · ${_fmtInt(stats.images)} images · '
+              '${stats.elapsed.inMinutes}m ${stats.elapsed.inSeconds % 60}s · '
+              '${stats.elapsed.inMilliseconds == 0 ? "—" : (stats.images * 60000 / stats.elapsed.inMilliseconds).toStringAsFixed(1)} images/min'
+              ' · ${stats.retries} listings need retry',
+              style: theme.textTheme.muted,
             ),
           ],
         ],

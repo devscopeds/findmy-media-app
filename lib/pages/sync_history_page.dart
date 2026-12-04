@@ -50,12 +50,11 @@ class SyncHistoryPage extends StatelessWidget {
                     enabled:
                         uploadPool.canPublish &&
                         !uploadPool.syncing &&
+                        !uploadPool.reverting &&
                         uploadPool.pending > 0,
                     onPressed: uploadPool.syncNow,
                     leading: const Icon(LucideIcons.cloudUpload, size: 15),
-                    child: Text(
-                      uploadPool.syncing ? 'Syncing…' : 'Sync now',
-                    ),
+                    child: Text(uploadPool.syncing ? 'Syncing…' : 'Sync now'),
                   ),
                 ],
               ),
