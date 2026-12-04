@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:postgres/postgres.dart';
@@ -274,81 +275,117 @@ class NeonSyncService extends ChangeNotifier {
       );
     });
     await conn.runTx((transaction) async {
-      // 1. Push local runs -> Neon
-      for (final row in snapshot.runs) {
+      // 1. Push local runs -> Neon in one batch query
+      if (snapshot.runs.isNotEmpty) {
+        final runsJson = jsonEncode([
+          for (final row in snapshot.runs)
+            {
+              'key': row['key'] as String,
+              'origin': row['origin'] as String,
+              'title': row['title'] as String,
+              'status': row['status'] as String,
+              'outputs': row['outputs'] as String,
+              'media_ids': (row['media_ids'] as String?) ?? '{}',
+              'listing_id': (row['listing_id'] as String?) ?? '',
+              'source_id': (row['source_id'] as String?) ?? '',
+              'expected': row['expected'] as int,
+              'updated_at': row['updated_at'] as String,
+              'error': row['error'] as String?,
+            },
+        ]);
         await transaction.execute(
           Sql.named('''
-          INSERT INTO desktop_image_runs (
-            key, origin, title, status, outputs, media_ids,
-            listing_id, source_id, expected, updated_at, error
-          ) VALUES (
-            @key, @origin, @title, @status, @outputs, @media_ids,
-            @listing_id, @source_id, @expected, @updated_at, @error
-          )
-          ON CONFLICT (key) DO UPDATE SET
-            title = EXCLUDED.title,
-            status = EXCLUDED.status,
-            outputs = EXCLUDED.outputs,
-            media_ids = EXCLUDED.media_ids,
-            listing_id = EXCLUDED.listing_id,
-            source_id = EXCLUDED.source_id,
-            expected = EXCLUDED.expected,
-            updated_at = EXCLUDED.updated_at,
-            error = EXCLUDED.error
-          WHERE desktop_image_runs.updated_at::timestamptz < EXCLUDED.updated_at::timestamptz
-            AND (desktop_image_runs.status <> 'Synced to production' OR
-              EXCLUDED.status = 'Synced to production')
-        '''),
-          parameters: {
-            'key': row['key'] as String,
-            'origin': row['origin'] as String,
-            'title': row['title'] as String,
-            'status': row['status'] as String,
-            'outputs': row['outputs'] as String,
-            'media_ids': (row['media_ids'] as String?) ?? '{}',
-            'listing_id': (row['listing_id'] as String?) ?? '',
-            'source_id': (row['source_id'] as String?) ?? '',
-            'expected': row['expected'] as int,
-            'updated_at': row['updated_at'] as String,
-            'error': row['error'] as String?,
-          },
+            INSERT INTO desktop_image_runs (
+              key, origin, title, status, outputs, media_ids,
+              listing_id, source_id, expected, updated_at, error
+            )
+            SELECT
+              x.key, x.origin, x.title, x.status, x.outputs, x.media_ids,
+              x.listing_id, x.source_id, x.expected, x.updated_at, x.error
+            FROM jsonb_to_recordset(@rows::jsonb) AS x(
+              key TEXT,
+              origin TEXT,
+              title TEXT,
+              status TEXT,
+              outputs TEXT,
+              media_ids TEXT,
+              listing_id TEXT,
+              source_id TEXT,
+              expected INTEGER,
+              updated_at TEXT,
+              error TEXT
+            )
+            ON CONFLICT (key) DO UPDATE SET
+              title = EXCLUDED.title,
+              status = EXCLUDED.status,
+              outputs = EXCLUDED.outputs,
+              media_ids = EXCLUDED.media_ids,
+              listing_id = EXCLUDED.listing_id,
+              source_id = EXCLUDED.source_id,
+              expected = EXCLUDED.expected,
+              updated_at = EXCLUDED.updated_at,
+              error = EXCLUDED.error
+            WHERE desktop_image_runs.updated_at::timestamptz < EXCLUDED.updated_at::timestamptz
+              AND (desktop_image_runs.status <> 'Synced to production' OR
+                EXCLUDED.status = 'Synced to production')
+          '''),
+          parameters: {'rows': runsJson},
         );
       }
 
-      // 2. Push local committed media -> Neon
-      for (final row in snapshot.commits) {
+      // 2. Push local committed media -> Neon in one batch query
+      if (snapshot.commits.isNotEmpty) {
+        final commitsJson = jsonEncode([
+          for (final row in snapshot.commits)
+            {
+              'origin': row['origin'] as String,
+              'media_id': row['media_id'] as String,
+              'digest': row['digest'] as String,
+            },
+        ]);
         await transaction.execute(
           Sql.named('''
-          INSERT INTO desktop_committed_media (origin, media_id, digest)
-          VALUES (@origin, @media_id, @digest)
-          ON CONFLICT (origin, media_id) DO NOTHING
-        '''),
-          parameters: {
-            'origin': row['origin'] as String,
-            'media_id': row['media_id'] as String,
-            'digest': row['digest'] as String,
-          },
+            INSERT INTO desktop_committed_media (origin, media_id, digest)
+            SELECT x.origin, x.media_id, x.digest
+            FROM jsonb_to_recordset(@rows::jsonb) AS x(
+              origin TEXT,
+              media_id TEXT,
+              digest TEXT
+            )
+            ON CONFLICT (origin, media_id) DO NOTHING
+          '''),
+          parameters: {'rows': commitsJson},
         );
       }
 
-      // 3. Push local sync events -> Neon
-      for (final row in snapshot.events) {
+      // 3. Push local sync events -> Neon in one batch query
+      if (snapshot.events.isNotEmpty) {
+        final eventsJson = jsonEncode([
+          for (final row in snapshot.events)
+            {
+              'origin': row['origin'] as String,
+              'created_at': row['created_at'] as String,
+              'severity': row['severity'] as String,
+              'event': row['event'] as String,
+              'reference': row['reference'] as String,
+            },
+        ]);
         await transaction.execute(
           Sql.named('''
-          INSERT INTO desktop_sync_events (
-            origin, created_at, severity, event, reference
-          ) VALUES (
-            @origin, @created_at, @severity, @event, @reference
-          )
-          ON CONFLICT (origin, created_at, severity, event, reference) DO NOTHING
-        '''),
-          parameters: {
-            'origin': row['origin'] as String,
-            'created_at': row['created_at'] as String,
-            'severity': row['severity'] as String,
-            'event': row['event'] as String,
-            'reference': row['reference'] as String,
-          },
+            INSERT INTO desktop_sync_events (
+              origin, created_at, severity, event, reference
+            )
+            SELECT x.origin, x.created_at, x.severity, x.event, x.reference
+            FROM jsonb_to_recordset(@rows::jsonb) AS x(
+              origin TEXT,
+              created_at TEXT,
+              severity TEXT,
+              event TEXT,
+              reference TEXT
+            )
+            ON CONFLICT (origin, created_at, severity, event, reference) DO NOTHING
+          '''),
+          parameters: {'rows': eventsJson},
         );
       }
     });

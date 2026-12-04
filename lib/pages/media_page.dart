@@ -106,6 +106,11 @@ class MediaPageState extends State<MediaPage> {
   Future<void> refreshLocalData() => _refreshRuns(reloadFiles: true);
   Future<void> startProcessing() => _startBucket();
 
+  Future<void> refreshProductionTotals() async {
+    await _totalsRefresh;
+    if (mounted && _authenticated) await _refreshTotals();
+  }
+
   Future<void> refreshAll() async {
     if (!_authenticated) return;
     await Future.wait([

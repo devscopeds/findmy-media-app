@@ -70,8 +70,16 @@ class DashboardPage extends StatelessWidget {
         Expanded(
           child: _KpiCard(
             icon: LucideIcons.layers,
-            label: 'Listings waiting',
+            label: 'Listings remaining',
             value: value(totals?.waiting),
+          ),
+        ),
+        const SizedBox(width: 14),
+        Expanded(
+          child: _KpiCard(
+            icon: LucideIcons.image,
+            label: 'Images remaining',
+            value: value(totals?.left),
           ),
         ),
         const SizedBox(width: 14),

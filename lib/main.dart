@@ -372,6 +372,10 @@ class _MainShellState extends State<MainShell> {
     _poolWasSyncing = widget.uploadPool.syncing;
     if (syncEnded) {
       unawaited(widget.onRefreshStorage());
+      if (widget.uploadPool.syncedImages > 0) {
+        final media = _mediaPageKey.currentState;
+        if (media != null) unawaited(media.refreshProductionTotals());
+      }
       if (widget.onSyncNeon != null) {
         unawaited(
           widget.onSyncNeon!().then((_) {

@@ -770,6 +770,21 @@ void main() {
             deviceInfo: null,
             bucket: items,
             readyToSync: 40,
+            mediaTotals: MediaTotals.fromRows([
+              for (final (listings, images) in [
+                (100, 500),
+                (200, 600),
+                (9, 134),
+              ])
+                {
+                  'listings_pending': listings,
+                  'images_left': images,
+                  'images_total': images + 10,
+                  'images_ready': 10,
+                  'images_processing': 0,
+                  'processed_today': 0,
+                },
+            ]),
             lastRunner: lastRunner,
             isProcessing: items.isNotEmpty,
             isStopping: stopping,
@@ -778,7 +793,11 @@ void main() {
     await tester.pumpWidget(screen());
     expect(find.text('Images ready to sync'), findsOneWidget);
     expect(find.text('40'), findsOneWidget);
-    expect(find.text('Images left'), findsNothing);
+    expect(find.text('Listings remaining'), findsOneWidget);
+    expect(find.text('309'), findsOneWidget);
+    expect(find.text('Images remaining'), findsOneWidget);
+    expect(find.text('1,234'), findsOneWidget);
+    expect(find.text('Images cached & ready'), findsNothing);
     expect(
       find.text('Select a listing in Media or click Start.'),
       findsOneWidget,
