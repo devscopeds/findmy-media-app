@@ -1,0 +1,483 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+
+import 'media_session_storage.dart';
+
+enum MediaFeed {
+  property('Property', 'property'),
+  cars('Cars', 'cars'),
+  events('Events', 'events');
+
+  const MediaFeed(this.label, this.route);
+
+  final String label;
+  final String route;
+}
+
+enum MediaReportFilter {
+  pending('Pending images', 'images_pending'),
+  ready('Images ready', 'images_ready'),
+  imported('All imported', 'inserted');
+
+  const MediaReportFilter(this.label, this.value);
+
+  final String label;
+  final String value;
+}
+
+class MediaReportRecord {
+  MediaReportRecord.fromJson(Map json)
+    : sourceId = json['external_id'] as String,
+      provider = json['provider'] as String,
+      listingId =
+          json['public_source_id'] as String? ??
+          json['listing_id'] as String? ??
+          '',
+      listingSlug = json['listing_slug'] as String? ?? '',
+      ready = (json['image_count'] as num?)?.toInt() ?? 0,
+      expected = (json['image_total'] as num?)?.toInt() ?? 0,
+      status = switch (json['media_status']) {
+        'ready' => 'Ready',
+        'processing' => 'Processing on server',
+        'failed' => 'Failed',
+        'upload_pending' => 'Pending',
+        _ => 'No status',
+      };
+
+  final String sourceId;
+  final String provider;
+  final String listingId;
+  final String listingSlug;
+  final int ready;
+  final int expected;
+  final String status;
+}
+
+class MediaReportPage {
+  MediaReportPage.fromParts({
+    required this.records,
+    required this.total,
+    required this.pageSize,
+    required this.imagesReady,
+    required this.imagesExpected,
+    required this.imagesProcessing,
+  });
+
+  MediaReportPage.fromJson(Map json)
+    : records = [
+        for (final item in json['records'] as List)
+          MediaReportRecord.fromJson(item as Map),
+      ],
+      total = (json['total'] as num).toInt(),
+      pageSize = (json['pageSize'] as num).toInt(),
+      imagesReady = (json['stats']?['images_ready'] as num?)?.toInt() ?? 0,
+      imagesExpected = (json['stats']?['images_total'] as num?)?.toInt() ?? 0,
+      imagesProcessing =
+          (json['stats']?['images_processing'] as num?)?.toInt() ?? 0;
+
+  final List<MediaReportRecord> records;
+  final int total;
+  final int pageSize;
+  final int imagesReady;
+  final int imagesExpected;
+  final int imagesProcessing;
+}
+
+class MediaTotals {
+  const MediaTotals({
+    required this.waiting,
+    required this.total,
+    required this.ready,
+    required this.processing,
+    required this.left,
+    required this.today,
+  });
+
+  final int waiting;
+  final int total;
+  final int ready;
+  final int processing;
+  final int left;
+  final int today;
+
+  factory MediaTotals.fromRows(Iterable<Map> rows) {
+    int sum(String key) =>
+        rows.fold(0, (total, row) => total + (row[key] as int));
+    return MediaTotals(
+      waiting: sum('listings_pending'),
+      total: sum('images_total'),
+      ready: sum('images_ready'),
+      processing: sum('images_processing'),
+      left: sum('images_left'),
+      today: sum('processed_today'),
+    );
+  }
+}
+
+typedef MediaSourceDetails = ({String title, List<String> sourcePaths});
+
+class ProductionMediaException implements Exception {
+  const ProductionMediaException(this.message, {this.needsSignIn = false});
+
+  final String message;
+  final bool needsSignIn;
+}
+
+class ProductionMediaReader {
+  ProductionMediaReader() : _client = HttpClient() {
+    _client.connectionTimeout = const Duration(seconds: 8);
+  }
+
+  final HttpClient _client;
+  String? _token;
+  bool canPublish = false;
+  bool supportsImageProofs = false;
+  final _storage = const MediaSessionStorage();
+  String get _storageKey => 'findmy-media-session:$origin';
+  static const productionOrigin = 'https://www.findmy.co.za';
+  static const origin = String.fromEnvironment(
+    'MEDIA_DESKTOP_API_ORIGIN',
+    defaultValue: productionOrigin,
+  );
+  static const maxPage = 1000;
+  static const _prefix = '/api/v1/media-desktop';
+  static String get environmentLabel => origin == productionOrigin
+      ? 'Production'
+      : origin == 'https://preview.findmy.co.za'
+      ? 'Staging'
+      : 'Local';
+
+  static bool allowsOrigin(String value, {required bool debug}) =>
+      value == productionOrigin ||
+      (debug &&
+          (value == 'https://preview.findmy.co.za' ||
+              value == 'http://127.0.0.1:4100'));
+
+  static String reportPath(
+    MediaFeed feed,
+    MediaReportFilter filter,
+    int page,
+    String search,
+    String sort,
+  ) => Uri(
+    path: '$_prefix/reports/${feed.route}',
+    queryParameters: {
+      'status': filter.value,
+      'page': page.toString(),
+      'sort': sort,
+      if (search.trim().isNotEmpty) 'search': search.trim(),
+    },
+  ).toString();
+
+  Future<void> signIn(String username, String password) async {
+    final json = await _request(
+      '$_prefix/session',
+      login: {'username': username, 'password': password},
+    );
+    final token = json['accessToken'];
+    if (token is! String || !RegExp(r"^[A-Za-z0-9_-]{43}$").hasMatch(token)) {
+      throw const ProductionMediaException(
+        'The Media API returned an invalid session.',
+      );
+    }
+    _token = token;
+    try {
+      await _storage.write(key: _storageKey, value: token);
+      await refreshCapabilities();
+    } catch (_) {
+      try {
+        await _request('$_prefix/session', method: 'DELETE');
+      } finally {
+        _token = null;
+      }
+      throw const ProductionMediaException(
+        'Could not save the session securely.',
+      );
+    }
+  }
+
+  Future<bool> resume() async {
+    _token = await _storage.read(key: _storageKey);
+    if (_token == null) return false;
+    try {
+      await refreshCapabilities();
+      return true;
+    } on ProductionMediaException catch (error) {
+      if (error.needsSignIn) return false;
+      _token = null;
+      rethrow;
+    }
+  }
+
+  Future<void> refreshCapabilities() async {
+    final session = await _request('$_prefix/session');
+    supportsImageProofs = session.containsKey('canPublish');
+    canPublish = session['canPublish'] == true;
+  }
+
+  Future<void> publishZip({
+    required File file,
+    required String digest,
+    required Map<String, String> source,
+    required List<Map<String, Object>> images,
+  }) async {
+    final result = await _request(
+      '$_prefix/publish',
+      method: 'POST',
+      payload: {
+        'archive': base64Encode(await file.readAsBytes()),
+        'digest': digest,
+        'source': source,
+        'images': images,
+      },
+    );
+    final expected = images.map((item) => item['mediaId']).toSet();
+    final ids = result['mediaIds'];
+    if (result['digest'] != digest ||
+        result['databaseCommitted'] != true ||
+        ids is! List ||
+        ids.length != expected.length ||
+        !expected.containsAll(ids)) {
+      throw const ProductionMediaException(
+        'The production commit receipt was incomplete.',
+      );
+    }
+  }
+
+  Future<void> signOut() async {
+    if (_token != null) await _request('$_prefix/session', method: 'DELETE');
+    _token = null;
+    await _storage.delete(key: _storageKey);
+  }
+
+  void close() => _client.close(force: true);
+
+  Future<MediaReportPage> list(
+    MediaFeed feed,
+    MediaReportFilter filter,
+    int page,
+    String search,
+    String sort,
+  ) async => MediaReportPage.fromJson(
+    await _request(reportPath(feed, filter, page, search, sort)),
+  );
+
+  Future<MediaSourceDetails> source(
+    MediaFeed feed,
+    MediaReportRecord record,
+  ) async {
+    final path = Uri(
+      path: '$_prefix/sources',
+      queryParameters: {
+        'vertical': feed.route,
+        'provider': record.provider,
+        'id': record.sourceId,
+      },
+    ).toString();
+    final json = await _request(path);
+    return (
+      title: json['title'] as String,
+      sourcePaths: (json['sourcePaths'] as List).cast<String>(),
+    );
+  }
+
+  Future<MediaTotals> totals() async {
+    final response = await _request('$_prefix/totals');
+    return MediaTotals.fromRows((response['feeds'] as List).cast<Map>());
+  }
+
+  String _originalPath(MediaFeed feed, MediaReportRecord record, [int? slot]) =>
+      Uri(
+        path: slot == null ? '$_prefix/originals' : '$_prefix/originals/$slot',
+        queryParameters: {
+          'vertical': feed.route,
+          'provider': record.provider,
+          'id': record.sourceId,
+        },
+      ).toString();
+
+  final _requestClock = Stopwatch()..start();
+  var _nextSlotRequestMs = 0;
+  var _nextOriginalRequestMs = 0;
+
+  Future<void> _paceOriginalRequest({required bool binary}) async {
+    final now = _requestClock.elapsedMilliseconds;
+    final next = binary ? _nextOriginalRequestMs : _nextSlotRequestMs;
+    final waitMs = next > now ? next - now : 0;
+    if (binary) {
+      _nextOriginalRequestMs = now + waitMs + 2100;
+    } else {
+      _nextSlotRequestMs = now + waitMs + 4200;
+    }
+    if (waitMs > 0) await Future<void>.delayed(Duration(milliseconds: waitMs));
+  }
+
+  Future<List<int>> pendingSlots(
+    MediaFeed feed,
+    MediaReportRecord record,
+  ) async {
+    await _paceOriginalRequest(binary: false);
+    final result = await _request(_originalPath(feed, record));
+    return (result['slots'] as List).cast<int>();
+  }
+
+  Future<File> saveOriginal(
+    MediaFeed feed,
+    MediaReportRecord record,
+    int slot,
+    File target,
+  ) async {
+    await _paceOriginalRequest(binary: true);
+    String? proof;
+    String? listingId;
+    final bytes = await _responseBytes(
+      _originalPath(feed, record, slot),
+      binary: true,
+      onHeaders: (headers) {
+        proof = headers.value('x-findmy-image-proof');
+        listingId = headers.value('x-findmy-listing-id');
+      },
+    );
+    if (bytes.length < 12) {
+      throw const FormatException('Image header is missing.');
+    }
+    final tag = String.fromCharCodes(bytes.sublist(0, 4));
+    final extended = String.fromCharCodes(bytes.sublist(4, 12));
+    final extension = switch ((tag, extended)) {
+      (_, 'ftypavif' || 'ftypavis' || 'ftypmif1') => 'avif',
+      ('II*\x00' || 'MM\x00*', _) => 'tif',
+      _ => 'jpg', // libvips detects JPEG, PNG, GIF and WebP from bytes.
+    };
+    final image = await File('${target.path}.$extension')
+        .writeAsBytes(bytes, flush: true);
+    if (proof != null && listingId != null) {
+      await File('${target.path}.proof').writeAsString(
+        jsonEncode({'proof': proof, 'listingId': listingId}),
+        flush: true,
+      );
+    }
+    return image;
+  }
+
+  Future<Map> _request(
+    String path, {
+    Map<String, String>? login,
+    String method = 'GET',
+    Map<String, Object>? payload,
+  }) async {
+    final bytes = await _responseBytes(
+      path,
+      login: login,
+      method: method,
+      payload: payload,
+    );
+    if (method == 'DELETE' && bytes.isEmpty) return {};
+    final json = jsonDecode(utf8.decode(bytes));
+    if (json is! Map) {
+      throw const ProductionMediaException(
+        'The Media API returned an invalid response.',
+      );
+    }
+    return json;
+  }
+
+  Future<Uint8List> _responseBytes(
+    String path, {
+    Map<String, String>? login,
+    String method = 'GET',
+    Map<String, Object>? payload,
+    bool binary = false,
+    void Function(HttpHeaders)? onHeaders,
+  }) async {
+    if (!allowsOrigin(origin, debug: kDebugMode)) {
+      throw const ProductionMediaException(
+        'The Media API address is invalid for this build.',
+      );
+    }
+    final token = _token;
+    if (login == null && token == null) {
+      throw const ProductionMediaException(
+        'Sign in to load media.',
+        needsSignIn: true,
+      );
+    }
+    final uri = Uri.parse(origin).resolve(path);
+    final request = await _client.openUrl(login == null ? method : 'POST', uri);
+    request.followRedirects = false;
+    request.headers.set(
+      HttpHeaders.acceptHeader,
+      binary ? 'application/octet-stream' : 'application/json',
+    );
+    if (login != null) {
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(login));
+    } else {
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      if (payload != null) {
+        request.headers.contentType = ContentType.json;
+        request.write(jsonEncode(payload));
+      }
+    }
+
+    final response = await request.close().timeout(
+      Duration(seconds: binary || payload != null ? 55 : 20),
+      onTimeout: () {
+        request.abort();
+        throw const ProductionMediaException(
+          'The Media API took too long to reply.',
+        );
+      },
+    );
+    if (method == 'DELETE' && response.statusCode == 204) return Uint8List(0);
+    if (response.statusCode != 200) {
+      await response.drain<void>().timeout(const Duration(seconds: 5));
+      if (response.statusCode == 401 && login == null) {
+        _token = null;
+        await _storage.delete(key: _storageKey);
+      }
+      throw switch (response.statusCode) {
+        400 when login != null => const ProductionMediaException(
+          'Check the username and password format.',
+        ),
+        401 => ProductionMediaException(
+          login == null
+              ? 'Your session expired. Sign in again.'
+              : 'Username or password is incorrect.',
+          needsSignIn: login == null,
+        ),
+        404 when login != null => const ProductionMediaException(
+          'The Media API is not available at this address.',
+        ),
+        404 => const ProductionMediaException(
+          'This listing is no longer available.',
+        ),
+        409 => const ProductionMediaException(
+          'The listing image changed or the slot is already filled in production.',
+        ),
+        429 => const ProductionMediaException(
+          'Too many requests. Wait a minute and try again.',
+        ),
+        503 => const ProductionMediaException(
+          'Desktop access has not been configured on this server.',
+        ),
+        _ => const ProductionMediaException(
+          'The Media API could not complete the request.',
+        ),
+      };
+    }
+    onHeaders?.call(response.headers);
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(const Duration(seconds: 10))) {
+      if (bytes.length + chunk.length > (binary ? 25 : 1) * 1024 * 1024) {
+        throw const ProductionMediaException(
+          'The Media API returned too much data.',
+        );
+      }
+      bytes.add(chunk);
+    }
+    return bytes.takeBytes();
+  }
+}
