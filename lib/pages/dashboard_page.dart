@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -7,30 +5,28 @@ import '../core/database/repositories/sync_repository.dart';
 import '../models/device_info.dart';
 import '../models/processing_config.dart';
 import '../models/service_state.dart';
-import '../services/media_processing_engine.dart';
 import '../services/production_media_reader.dart';
 import '../theme.dart';
+import 'bucket_page.dart';
 
 class DashboardPage extends StatelessWidget {
   const DashboardPage({
     super.key,
-    required this.snapshot,
     required this.deviceInfo,
     required this.config,
-    required this.onStart,
-    required this.onPause,
-    required this.onStop,
+    this.bucket = const [],
+    this.isProcessing = false,
+    this.isStopping = false,
     this.syncState,
     this.mediaTotals,
     this.logs = const [],
   });
 
-  final EngineSnapshot snapshot;
   final DeviceInfo? deviceInfo;
   final ProcessingConfig config;
-  final VoidCallback? onStart;
-  final VoidCallback? onPause;
-  final VoidCallback? onStop;
+  final List<BucketItem> bucket;
+  final bool isProcessing;
+  final bool isStopping;
   final SyncStateSnapshot? syncState;
   final MediaTotals? mediaTotals;
   final List<LogEntry> logs;
@@ -77,14 +73,6 @@ class DashboardPage extends StatelessWidget {
         const SizedBox(width: 14),
         Expanded(
           child: _KpiCard(
-            icon: LucideIcons.image,
-            label: 'Images left',
-            value: value(totals?.left),
-          ),
-        ),
-        const SizedBox(width: 14),
-        Expanded(
-          child: _KpiCard(
             icon: LucideIcons.images,
             label: 'Expected images',
             value: value(totals?.total),
@@ -97,10 +85,22 @@ class DashboardPage extends StatelessWidget {
   Widget _buildProcessingRow(BuildContext context) {
     final theme = ShadTheme.of(context);
     final colors = theme.colorScheme;
-    const progress = 0.0;
-    const pctText = '0%';
-    const jobTitle = 'Select a listing in Media';
-    const imageCountText = 'Manual processing';
+    final active = bucket.where((item) => item.isActive).firstOrNull;
+    final run = active?.run;
+    final expected = run != null && run.expected > 0
+        ? run.expected
+        : active?.record.expected ?? 0;
+    final completed = run?.completed ?? 0;
+    final progress = expected > 0
+        ? (completed / expected).clamp(0.0, 1.0)
+        : null;
+    final listingId = active?.record.listingId;
+    final title = run?.title ?? active?.record.listingSlug.replaceAll('-', ' ');
+    final status = isStopping
+        ? 'Stopping after current bucket'
+        : isProcessing
+        ? (run?.status ?? 'Preparing listing')
+        : 'Idle';
 
     return ShadCard(
       padding: const EdgeInsets.all(18),
@@ -126,68 +126,34 @@ class DashboardPage extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 14),
-          Row(
-            children: [
-              SizedBox(
-                width: 72,
-                height: 72,
-                child: CustomPaint(
-                  painter: _RingPainter(
-                    progress: progress,
-                    trackColor: colors.muted,
-                    progressColor: FindMyTheme.orange,
-                  ),
-                  child: Center(
-                    child: Text(
-                      pctText,
-                      style: theme.textTheme.small.copyWith(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 15,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 20),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      jobTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.p.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        spacing: 12,
-                        runSpacing: 4,
-                        children: [
-                          Text(
-                            imageCountText,
-                            style: theme.textTheme.small,
-                          ),
-                          Text(
-                            'Elapsed: ${snapshot.formattedElapsed}  |  '
-                            'Throughput: ${snapshot.throughputPerMin} img/min',
-                            style: theme.textTheme.muted,
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    ShadProgress(value: progress, minHeight: 8),
-                  ],
-                ),
-              ),
-            ],
+          Semantics(
+            liveRegion: true,
+            child: Text(status, style: theme.textTheme.large),
           ),
+          const SizedBox(height: 6),
+          if (!isProcessing)
+            Text(
+              'Select a listing in Media or click Start.',
+              style: theme.textTheme.muted,
+            )
+          else ...[
+            if (active != null)
+              Text(
+                '${title?.isNotEmpty == true ? title : 'Listing'} · $listingId',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            if (expected > 0)
+              Text('$completed of $expected images processed on this device'),
+            if (run?.error case final error?)
+              Text(error, style: TextStyle(color: colors.destructive)),
+            const SizedBox(height: 12),
+            ShadProgress(
+              value: progress,
+              minHeight: 8,
+              semanticsLabel: 'Current listing processing progress',
+            ),
+          ],
         ],
       ),
     );
@@ -267,16 +233,12 @@ class DashboardPage extends StatelessWidget {
                 const SizedBox(height: 10),
                 _HealthRow(
                   name: 'Worker',
-                  status: snapshot.status == WorkerStatus.stopped
-                      ? 'Stopped'
-                      : 'Healthy',
-                  metric: switch (snapshot.status) {
-                    WorkerStatus.running =>
-                      'Running (${snapshot.activeWorkerCount}t)',
-                    WorkerStatus.paused => 'Paused',
-                    WorkerStatus.stopped => 'Stopped',
-                  },
-                  isHealthy: snapshot.status != WorkerStatus.stopped,
+                  status: isProcessing ? 'Active' : 'Idle',
+                  metric: isStopping
+                      ? 'Finishing bucket'
+                      : isProcessing
+                      ? '${bucket.where((item) => item.isActive).length} active'
+                      : 'Waiting for work',
                 ),
                 const SizedBox(height: 10),
                 _HealthRow(
@@ -298,51 +260,6 @@ class DashboardPage extends StatelessWidget {
       ],
     );
   }
-}
-
-class _RingPainter extends CustomPainter {
-  _RingPainter({
-    required this.progress,
-    required this.trackColor,
-    required this.progressColor,
-  });
-
-  final double progress;
-  final Color trackColor;
-  final Color progressColor;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const strokeWidth = 7.0;
-    final center = Offset(size.width / 2, size.height / 2);
-    final radius = (size.width - strokeWidth) / 2;
-
-    final trackPaint = Paint()
-      ..color = trackColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth;
-
-    final progressPaint = Paint()
-      ..color = progressColor
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = strokeWidth;
-
-    canvas.drawCircle(center, radius, trackPaint);
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: radius),
-      -math.pi / 2,
-      2 * math.pi * progress,
-      false,
-      progressPaint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_RingPainter oldDelegate) =>
-      oldDelegate.progress != progress ||
-      oldDelegate.trackColor != trackColor ||
-      oldDelegate.progressColor != progressColor;
 }
 
 class _KpiCard extends StatelessWidget {
@@ -552,10 +469,7 @@ class _UtilizationBar extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 8),
-        Expanded(
-          flex: 4,
-          child: ShadProgress(value: clamped, minHeight: 8),
-        ),
+        Expanded(flex: 4, child: ShadProgress(value: clamped, minHeight: 8)),
         const SizedBox(width: 8),
         SizedBox(
           width: 36,

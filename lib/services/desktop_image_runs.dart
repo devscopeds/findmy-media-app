@@ -31,7 +31,7 @@ class DesktopImageRun {
               row['error'] == _legacyUnverifiedError
           ? null
           : row['error'] as String?,
-      updatedAt = DateTime.parse(row['updated_at'] as String),
+      _savedTimestamp = row['updated_at'] as String,
       mediaIds = (jsonDecode(row['media_ids'] as String) as Map)
           .cast<String, String>(),
       listingId = (row['listing_id'] as String?) ?? '',
@@ -47,7 +47,8 @@ class DesktopImageRun {
   final String status;
   final int expected;
   final String? error;
-  final DateTime updatedAt;
+  final String _savedTimestamp;
+  DateTime get updatedAt => DateTime.parse(_savedTimestamp);
   final Map<String, List<dynamic>> outputs;
   final Map<String, String> mediaIds;
   final String listingId;
@@ -296,33 +297,77 @@ class DesktopImageRuns {
     return rows.map((row) => row['media_id'] as String).toSet();
   }
 
-  Future<void> saveCommit(
-    String runKey,
-    List<String> ids,
+  Future<void> saveArchiveCommit(
+    Map<String, List<String>> published,
     String digest,
   ) async {
     await database.transaction((txn) async {
-      for (final id in ids) {
-        await txn.insert('desktop_committed_media', {
-          'origin': ProductionMediaReader.origin,
-          'media_id': id,
-          'digest': digest,
-        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      for (final entry in published.entries) {
+        for (final id in entry.value) {
+          await txn.insert('desktop_committed_media', {
+            'origin': ProductionMediaReader.origin,
+            'media_id': id,
+            'digest': digest,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        }
+        await txn.rawUpdate(
+          '''
+          UPDATE desktop_image_runs AS r
+          SET status = 'Synced to production', updated_at = ?, error = NULL
+          WHERE r.origin = ? AND r.key = ? AND r.status = 'Processed locally'
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(r.outputs) output
+              LEFT JOIN json_each(r.media_ids) media ON output.key = media.key
+              WHERE NOT EXISTS (SELECT 1 FROM desktop_committed_media c
+                WHERE c.origin = r.origin AND c.media_id = media.value)
+            )
+          ''',
+          [
+            DateTime.now().toUtc().toIso8601String(),
+            ProductionMediaReader.origin,
+            entry.key,
+          ],
+        );
       }
-      await txn.rawUpdate(
-        '''
-        UPDATE desktop_image_runs AS r SET status = 'Synced to production'
-        WHERE r.origin = ? AND r.key = ? AND r.status = 'Processed locally'
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(r.outputs) output JOIN json_each(r.media_ids) media ON output.key = media.key
-            WHERE NOT EXISTS (SELECT 1 FROM desktop_committed_media c
-              WHERE c.origin = r.origin AND c.media_id = media.value)
-          )
-      ''',
-        [ProductionMediaReader.origin, runKey],
-      );
     });
-    await _deleteCommittedLocalFiles(runKey, ids.toSet());
+    for (final entry in published.entries) {
+      await _deleteCommittedLocalFiles(entry.key, entry.value.toSet());
+    }
+  }
+
+  Future<void> requeueUnavailableOutputs() async {
+    final candidates = await uploadCandidates();
+    final committed = await committedIds([
+      for (final run in candidates) ...run.mediaIds.values,
+    ]);
+    final db = await database.database;
+    for (final run in candidates) {
+      final key = run.key;
+      final missing = run.outputs.keys.any((slot) {
+        final id = run.mediaIds[slot];
+        if (id == null || committed.contains(id)) return false;
+        final variants = run.variants(slot);
+        final root = p.join(
+          database.workspace.processedRootDir,
+          'desktop',
+          key,
+          slot,
+        );
+        return variants.length != 2 ||
+            variants.any(
+              (variant) =>
+                  !p.equals(variant.path, p.join(root, variant.name)) ||
+                  !File(variant.path).existsSync(),
+            );
+      });
+      if (!missing) continue;
+      await db.update(
+        'desktop_image_runs',
+        {'status': 'Pending', 'error': null},
+        where: "origin = ? AND key = ? AND status = 'Processed locally' AND updated_at = ?",
+        whereArgs: [ProductionMediaReader.origin, key, run._savedTimestamp],
+      );
+    }
   }
 
   Future<void> _deleteCommittedLocalFiles(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -133,7 +134,7 @@ class ProductionMediaReader {
 
   final HttpClient _client;
   String? _token;
-  bool canPublish = false;
+  bool canPublishArchive = false;
   bool supportsImageProofs = false;
   final _storage = const MediaSessionStorage();
   String get _storageKey => 'findmy-media-session:$origin';
@@ -215,36 +216,45 @@ class ProductionMediaReader {
   Future<void> refreshCapabilities() async {
     final session = await _request('$_prefix/session');
     supportsImageProofs = session.containsKey('canPublish');
-    canPublish = session['canPublish'] == true;
+    canPublishArchive = session['canPublishArchive'] == true;
   }
 
-  Future<void> publishZip({
+  Future<Set<String>> publishArchive({
     required File file,
     required String digest,
-    required Map<String, String> source,
-    required List<Map<String, Object>> images,
+    required List<Map<String, Object>> listings,
+    required Set<String> expectedIds,
   }) async {
-    final result = await _request(
-      '$_prefix/publish',
-      method: 'POST',
-      payload: {
-        'archive': base64Encode(await file.readAsBytes()),
-        'digest': digest,
-        'source': source,
-        'images': images,
-      },
+    final metadata = utf8.encode(
+      jsonEncode({'digest': digest, 'listings': listings}),
     );
-    final expected = images.map((item) => item['mediaId']).toSet();
+    final prefix = ByteData(4)..setUint32(0, metadata.length);
+    final length = await file.length();
+    final bytes = await _responseBytes(
+      '$_prefix/publish-archive',
+      method: 'POST',
+      archive: (
+        file: file,
+        metadata: metadata,
+        prefix: prefix.buffer.asUint8List(),
+        length: length,
+      ),
+    );
+    final result = jsonDecode(utf8.decode(bytes));
+    if (result is! Map || result['digest'] != digest) {
+      throw const ProductionMediaException('The archive receipt was invalid.');
+    }
     final ids = result['mediaIds'];
-    if (result['digest'] != digest ||
-        result['databaseCommitted'] != true ||
+    if (result['databaseCommitted'] != true ||
         ids is! List ||
-        ids.length != expected.length ||
-        !expected.containsAll(ids)) {
+        ids.length != expectedIds.length ||
+        ids.any((id) => id is! String || !expectedIds.contains(id)) ||
+        ids.toSet().length != expectedIds.length) {
       throw const ProductionMediaException(
-        'The production commit receipt was incomplete.',
+        'The archive receipt was incomplete.',
       );
     }
+    return ids.cast<String>().toSet();
   }
 
   Future<void> signOut() async {
@@ -389,6 +399,7 @@ class ProductionMediaReader {
     Map<String, String>? login,
     String method = 'GET',
     Map<String, Object>? payload,
+    ({File file, List<int> metadata, Uint8List prefix, int length})? archive,
     bool binary = false,
     void Function(HttpHeaders)? onHeaders,
   }) async {
@@ -416,14 +427,38 @@ class ProductionMediaReader {
       request.write(jsonEncode(login));
     } else {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      if (payload != null) {
+      if (archive != null) {
+        request.headers.contentType = ContentType(
+          'application',
+          'vnd.findmy.media-archive',
+        );
+        request.contentLength =
+            archive.prefix.length + archive.metadata.length + archive.length;
+        try {
+          request.add(archive.prefix);
+          request.add(archive.metadata);
+          await request
+              .addStream(archive.file.openRead())
+              .timeout(const Duration(minutes: 5));
+        } on TimeoutException {
+          request.abort();
+          throw const ProductionMediaException(
+            'Uploading the ZIP took too long.',
+          );
+        } catch (_) {
+          request.abort();
+          rethrow;
+        }
+      } else if (payload != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(payload));
       }
     }
 
     final response = await request.close().timeout(
-      Duration(seconds: binary || payload != null ? 55 : 20),
+      Duration(
+        seconds: archive != null ? 320 : (binary || payload != null ? 55 : 20),
+      ),
       onTimeout: () {
         request.abort();
         throw const ProductionMediaException(
@@ -454,8 +489,20 @@ class ProductionMediaReader {
         404 => const ProductionMediaException(
           'This listing is no longer available.',
         ),
+        400 when archive != null => const ProductionMediaException(
+          'Production rejected the ZIP manifest. Refresh Media and try again.',
+        ),
+        413 => const ProductionMediaException(
+          'The ZIP exceeds the server upload limit.',
+        ),
+        502 when archive != null => const ProductionMediaException(
+          'Production could not confirm the ZIP. Your files are still local. Try Sync now again.',
+        ),
         409 => const ProductionMediaException(
           'The listing image changed or the slot is already filled in production.',
+        ),
+        422 when archive != null => const ProductionMediaException(
+          'The media VPS rejected the ZIP. Check the local variants before retrying.',
         ),
         429 => const ProductionMediaException(
           'Too many requests. Wait a minute and try again.',

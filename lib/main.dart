@@ -131,11 +131,13 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
       await _uploadPool.refresh();
       await _refreshStorageBreakdown();
       if (!widget.useInMemoryDb) {
-        unawaited(_neonSync.init(_databaseService).then((_) async {
-          if (_neonSync.connected) {
-            await _uploadPool.refresh();
-          }
-        }));
+        unawaited(
+          _neonSync.init(_databaseService).then((_) async {
+            if (_neonSync.connected) {
+              await _uploadPool.refresh();
+            }
+          }),
+        );
       }
     } catch (e) {
       debugPrint('Startup DB/sync initialization warning: $e');
@@ -362,10 +364,12 @@ class _MainShellState extends State<MainShell> {
     if (syncEnded) {
       unawaited(widget.onRefreshStorage());
       if (widget.onSyncNeon != null) {
-        unawaited(widget.onSyncNeon!().then((_) {
-          final media = _mediaPageKey.currentState;
-          if (media != null) unawaited(media.refreshLocalData());
-        }));
+        unawaited(
+          widget.onSyncNeon!().then((_) {
+            final media = _mediaPageKey.currentState;
+            if (media != null) unawaited(media.refreshLocalData());
+          }),
+        );
       } else {
         final media = _mediaPageKey.currentState;
         if (media != null) unawaited(media.refreshLocalData());
@@ -397,13 +401,13 @@ class _MainShellState extends State<MainShell> {
         await widget.onRefreshMetrics();
       }
 
+      if (widget.onSyncNeon != null) await widget.onSyncNeon!();
+      await widget.uploadPool.refresh();
       await Future.wait([
         if (media != null) media.refreshAll(),
         widget.onRefreshStorage(),
         refreshDevice(),
         widget.syncService.refreshSnapshot(),
-        if (widget.onSyncNeon != null) widget.onSyncNeon!(),
-        widget.uploadPool.refresh(),
       ]);
     } catch (_) {
       if (mounted) {
@@ -581,15 +585,14 @@ class _MainShellState extends State<MainShell> {
                               builder: (context, syncState, _) {
                                 return switch (_visibleIndex) {
                                   0 => DashboardPage(
-                                    snapshot: snapshot,
                                     deviceInfo: widget.deviceInfo,
                                     config: widget.config,
                                     syncState: syncState,
                                     mediaTotals: _mediaTotals,
                                     logs: widget.uploadPool.logs,
-                                    onStart: null,
-                                    onPause: null,
-                                    onStop: null,
+                                    bucket: _bucketItems,
+                                    isProcessing: _bucketRunning,
+                                    isStopping: _bucketStopping,
                                   ),
                                   2 => BucketPage(
                                     items: _bucketItems,
@@ -614,13 +617,17 @@ class _MainShellState extends State<MainShell> {
                                     onConnectNeon: widget.onConnectNeon,
                                     onSyncNeon: () {
                                       if (widget.onSyncNeon != null) {
-                                        unawaited(widget.onSyncNeon!().then((_) {
-                                          final media =
-                                              _mediaPageKey.currentState;
-                                          if (media != null) {
-                                            unawaited(media.refreshLocalData());
-                                          }
-                                        }));
+                                        unawaited(
+                                          widget.onSyncNeon!().then((_) {
+                                            final media =
+                                                _mediaPageKey.currentState;
+                                            if (media != null) {
+                                              unawaited(
+                                                media.refreshLocalData(),
+                                              );
+                                            }
+                                          }),
+                                        );
                                       }
                                     },
                                     onDisconnectNeon: () {

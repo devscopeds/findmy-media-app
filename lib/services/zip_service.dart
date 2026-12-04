@@ -28,8 +28,8 @@ class ZipService {
   final WorkspaceManager workspace;
   final StorageService storage;
 
-  static const maxImages = 100;
-  static const maxArchiveBytes = 12 * 1024 * 1024;
+  static const maxImages = 1000;
+  static const maxArchiveBytes = 94 * 1024 * 1024;
 
   Future<ZipPackageResult> packageJob({
     required String jobId,

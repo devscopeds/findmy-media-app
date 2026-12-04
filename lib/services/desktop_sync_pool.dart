@@ -29,7 +29,7 @@ class DesktopSyncPool extends ChangeNotifier {
   int unverified = 0;
   bool syncing = false;
   ProductionMediaReader? publisher;
-  bool get canPublish => publisher?.canPublish == true;
+  bool get canPublish => publisher?.canPublishArchive == true;
   int syncedImages = 0;
   bool _disposed = false;
   int syncTotal = 0;
@@ -53,6 +53,7 @@ class DesktopSyncPool extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
+    if (!syncing) await runs.requeueUnavailableOutputs();
     await _refreshCounts();
     final db = await runs.database.database;
     final rows = await db.query(
@@ -168,7 +169,9 @@ class DesktopSyncPool extends ChangeNotifier {
 
   Future<void> syncNow() async {
     final reader = publisher;
-    if (syncing || _disposed || reader == null || !reader.canPublish) return;
+    if (syncing || _disposed || reader == null || !reader.canPublishArchive) {
+      return;
+    }
     syncing = true;
     syncFailed = false;
     syncedImages = 0;
@@ -176,6 +179,7 @@ class DesktopSyncPool extends ChangeNotifier {
     _showSyncStatus('Checking images ready to sync…');
     var reference = '';
     try {
+      await runs.requeueUnavailableOutputs();
       final images = await items();
       syncTotal = images.length;
       if (images.isEmpty) {
@@ -192,14 +196,8 @@ class DesktopSyncPool extends ChangeNotifier {
         workspace: runs.database.workspace,
         storage: const StorageService(),
       );
-      final clock = Stopwatch()..start();
-      var nextRequest = 0;
-      var batchIndex = 0;
-      for (final entry in batches.entries) {
-        if (_disposed) return;
-        final batch = entry.value;
-        final label = 'batch ${++batchIndex} of ${batches.length}';
-        reference = entry.key.substring(0, 16);
+      final listings = <Map<String, Object>>[];
+      for (final batch in batches.values) {
         final source = Map<String, String>.of(batch.first.source)
           ..remove('proof');
         if (batch.any(
@@ -212,28 +210,9 @@ class DesktopSyncPool extends ChangeNotifier {
             'A listing has inconsistent production source IDs. Reprocess the listing.',
           );
         }
-        _showSyncStatus('Preparing ZIP for $label…');
-        final zip = await packer.packageFiles(
-          jobId: 'sync-$reference',
-          allocatedImages: {
-            for (final image in batch) image.mediaId: image.variants,
-          },
-        );
-        final wait = nextRequest - clock.elapsedMilliseconds;
-        if (wait > 0) {
-          _showSyncStatus('ZIP ready. Waiting to send $label…');
-          await Future<void>.delayed(Duration(milliseconds: wait));
-        }
-        if (_disposed) return;
-        nextRequest = clock.elapsedMilliseconds + 2500;
-        _showSyncStatus(
-          'Uploading $label and waiting for production confirmation…',
-        );
-        await reader.publishZip(
-          file: File(zip.zipPath),
-          digest: zip.sha256Digest,
-          source: source,
-          images: [
+        listings.add({
+          'source': source,
+          'images': [
             for (final image in batch)
               {
                 'mediaId': image.mediaId,
@@ -241,30 +220,52 @@ class DesktopSyncPool extends ChangeNotifier {
                 'proof': image.source['proof']!,
               },
           ],
+        });
+      }
+      _showSyncStatus('Preparing one ZIP for ${images.length} images…');
+      final zip = await packer.packageFiles(
+        jobId: 'sync-archive',
+        allocatedImages: {
+          for (final image in images) image.mediaId: image.variants,
+        },
+      );
+      if (_disposed) return;
+      reference = zip.sha256Digest.substring(0, 16);
+      _showSyncStatus('Uploading ZIP and waiting for production confirmation…');
+      final committed = await reader.publishArchive(
+        file: File(zip.zipPath),
+        digest: zip.sha256Digest,
+        listings: listings,
+        expectedIds: images.map((image) => image.mediaId).toSet(),
+      );
+      _showSyncStatus('Saving the production receipt…');
+      if (committed.length != images.length ||
+          images.any((image) => !committed.contains(image.mediaId))) {
+        throw const ProductionMediaException(
+          'The archive receipt was incomplete.',
         );
-        _showSyncStatus('Saving the production receipt for $label…');
-        await runs.saveCommit(
-          entry.key,
-          batch.map((item) => item.mediaId).toList(),
-          zip.sha256Digest,
-        );
-        syncedImages += batch.length;
-        await _refreshCounts();
-        _changed();
+      }
+      await runs.saveArchiveCommit({
+        for (final entry in batches.entries)
+          entry.key: entry.value.map((image) => image.mediaId).toList(),
+      }, zip.sha256Digest);
+      syncedImages = images.length;
+      await _refreshCounts();
+      if (syncedImages > 0) {
         await record(
           LogLevel.info,
-          'VPS publication verified and production attachments committed for ${batch.length} images',
-          zip.sha256Digest.substring(0, 16),
+          'VPS publication verified and production attachments committed for $syncedImages images',
+          reference,
         );
-        try {
-          await File(zip.zipPath).delete();
-        } on FileSystemException {
-          await record(
-            LogLevel.warn,
-            'Production committed. The local ZIP could not be removed.',
-            reference,
-          );
-        }
+      }
+      try {
+        await File(zip.zipPath).delete();
+      } on FileSystemException {
+        await record(
+          LogLevel.warn,
+          'The local ZIP could not be removed.',
+          reference,
+        );
       }
       _showSyncStatus('Sync complete.');
     } on ProductionMediaException catch (error) {

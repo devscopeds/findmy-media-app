@@ -58,7 +58,9 @@ class NeonSyncService extends ChangeNotifier {
     }
     final dbName = uri.path.replaceFirst(RegExp(r'^/'), '');
     if (dbName.isEmpty) {
-      throw const FormatException('PostgreSQL URL must include a database name.');
+      throw const FormatException(
+        'PostgreSQL URL must include a database name.',
+      );
     }
     final userInfo = uri.userInfo;
     final colon = userInfo.indexOf(':');
@@ -248,18 +250,34 @@ class NeonSyncService extends ChangeNotifier {
   }
 
   Future<void> _syncInternal(Connection conn, DatabaseService database) async {
-    final db = await database.database;
     final origin = ProductionMediaReader.origin;
 
-    // 1. Push local runs -> Neon
-    final localRuns = await db.query(
-      'desktop_image_runs',
-      where: 'origin = ?',
-      whereArgs: [origin],
-    );
-    for (final row in localRuns) {
-      await conn.execute(
-        Sql.named('''
+    final snapshot = await database.transaction((txn) async {
+      return (
+        runs: await txn.query(
+          'desktop_image_runs',
+          where: 'origin = ?',
+          whereArgs: [origin],
+        ),
+        commits: await txn.query(
+          'desktop_committed_media',
+          where: 'origin = ?',
+          whereArgs: [origin],
+        ),
+        events: await txn.query(
+          'desktop_sync_events',
+          where: 'origin = ?',
+          whereArgs: [origin],
+          orderBy: 'id DESC',
+          limit: 500,
+        ),
+      );
+    });
+    await conn.runTx((transaction) async {
+      // 1. Push local runs -> Neon
+      for (final row in snapshot.runs) {
+        await transaction.execute(
+          Sql.named('''
           INSERT INTO desktop_image_runs (
             key, origin, title, status, outputs, media_ids,
             listing_id, source_id, expected, updated_at, error
@@ -277,56 +295,46 @@ class NeonSyncService extends ChangeNotifier {
             expected = EXCLUDED.expected,
             updated_at = EXCLUDED.updated_at,
             error = EXCLUDED.error
-          WHERE desktop_image_runs.updated_at < EXCLUDED.updated_at
+          WHERE desktop_image_runs.updated_at::timestamptz < EXCLUDED.updated_at::timestamptz
+            AND (desktop_image_runs.status <> 'Synced to production' OR
+              EXCLUDED.status = 'Synced to production')
         '''),
-        parameters: {
-          'key': row['key'] as String,
-          'origin': row['origin'] as String,
-          'title': row['title'] as String,
-          'status': row['status'] as String,
-          'outputs': row['outputs'] as String,
-          'media_ids': (row['media_ids'] as String?) ?? '{}',
-          'listing_id': (row['listing_id'] as String?) ?? '',
-          'source_id': (row['source_id'] as String?) ?? '',
-          'expected': row['expected'] as int,
-          'updated_at': row['updated_at'] as String,
-          'error': row['error'] as String?,
-        },
-      );
-    }
+          parameters: {
+            'key': row['key'] as String,
+            'origin': row['origin'] as String,
+            'title': row['title'] as String,
+            'status': row['status'] as String,
+            'outputs': row['outputs'] as String,
+            'media_ids': (row['media_ids'] as String?) ?? '{}',
+            'listing_id': (row['listing_id'] as String?) ?? '',
+            'source_id': (row['source_id'] as String?) ?? '',
+            'expected': row['expected'] as int,
+            'updated_at': row['updated_at'] as String,
+            'error': row['error'] as String?,
+          },
+        );
+      }
 
-    // 2. Push local committed media -> Neon
-    final localCommits = await db.query(
-      'desktop_committed_media',
-      where: 'origin = ?',
-      whereArgs: [origin],
-    );
-    for (final row in localCommits) {
-      await conn.execute(
-        Sql.named('''
+      // 2. Push local committed media -> Neon
+      for (final row in snapshot.commits) {
+        await transaction.execute(
+          Sql.named('''
           INSERT INTO desktop_committed_media (origin, media_id, digest)
           VALUES (@origin, @media_id, @digest)
           ON CONFLICT (origin, media_id) DO NOTHING
         '''),
-        parameters: {
-          'origin': row['origin'] as String,
-          'media_id': row['media_id'] as String,
-          'digest': row['digest'] as String,
-        },
-      );
-    }
+          parameters: {
+            'origin': row['origin'] as String,
+            'media_id': row['media_id'] as String,
+            'digest': row['digest'] as String,
+          },
+        );
+      }
 
-    // 3. Push local sync events -> Neon
-    final localEvents = await db.query(
-      'desktop_sync_events',
-      where: 'origin = ?',
-      whereArgs: [origin],
-      orderBy: 'id DESC',
-      limit: 500,
-    );
-    for (final row in localEvents) {
-      await conn.execute(
-        Sql.named('''
+      // 3. Push local sync events -> Neon
+      for (final row in snapshot.events) {
+        await transaction.execute(
+          Sql.named('''
           INSERT INTO desktop_sync_events (
             origin, created_at, severity, event, reference
           ) VALUES (
@@ -334,15 +342,16 @@ class NeonSyncService extends ChangeNotifier {
           )
           ON CONFLICT (origin, created_at, severity, event, reference) DO NOTHING
         '''),
-        parameters: {
-          'origin': row['origin'] as String,
-          'created_at': row['created_at'] as String,
-          'severity': row['severity'] as String,
-          'event': row['event'] as String,
-          'reference': row['reference'] as String,
-        },
-      );
-    }
+          parameters: {
+            'origin': row['origin'] as String,
+            'created_at': row['created_at'] as String,
+            'severity': row['severity'] as String,
+            'event': row['event'] as String,
+            'reference': row['reference'] as String,
+          },
+        );
+      }
+    });
 
     // 4. Pull Neon runs -> local SQLite (when missing locally or newer)
     final remoteRuns = await conn.execute(
@@ -354,11 +363,6 @@ class NeonSyncService extends ChangeNotifier {
       '''),
       parameters: {'origin': origin},
     );
-    final localUpdatedByKey = <String, String>{
-      for (final row in localRuns)
-        row['key'] as String: row['updated_at'] as String,
-    };
-
     // 5. Pull Neon committed media -> local SQLite
     final remoteCommits = await conn.execute(
       Sql.named('''
@@ -386,40 +390,43 @@ class NeonSyncService extends ChangeNotifier {
         final cols = row.toColumnMap();
         final key = cols['key'] as String;
         final remoteUpdated = cols['updated_at'] as String;
-        final localUpdated = localUpdatedByKey[key];
-        if (localUpdated != null && localUpdated.compareTo(remoteUpdated) >= 0) {
-          continue;
-        }
-        await txn.insert(
+        final current = await txn.query(
           'desktop_image_runs',
-          {
-            'key': key,
-            'origin': cols['origin'] as String,
-            'title': cols['title'] as String,
-            'status': cols['status'] as String,
-            'outputs': cols['outputs'] as String,
-            'media_ids': cols['media_ids'] as String,
-            'listing_id': cols['listing_id'] as String,
-            'source_id': cols['source_id'] as String,
-            'expected': cols['expected'] as int,
-            'updated_at': remoteUpdated,
-            'error': cols['error'] as String?,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
+          columns: ['status', 'updated_at'],
+          where: 'key = ? AND origin = ?',
+          whereArgs: [key, origin],
         );
+        if (current.isNotEmpty) {
+          final local = current.single;
+          if ((local['status'] == 'Synced to production' &&
+                  cols['status'] != 'Synced to production') ||
+              !DateTime.parse(remoteUpdated)
+                  .isAfter(DateTime.parse(local['updated_at'] as String))) {
+            continue;
+          }
+        }
+        await txn.insert('desktop_image_runs', {
+          'key': key,
+          'origin': cols['origin'] as String,
+          'title': cols['title'] as String,
+          'status': cols['status'] as String,
+          'outputs': cols['outputs'] as String,
+          'media_ids': cols['media_ids'] as String,
+          'listing_id': cols['listing_id'] as String,
+          'source_id': cols['source_id'] as String,
+          'expected': cols['expected'] as int,
+          'updated_at': remoteUpdated,
+          'error': cols['error'] as String?,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
 
       for (final row in remoteCommits) {
         final cols = row.toColumnMap();
-        await txn.insert(
-          'desktop_committed_media',
-          {
-            'origin': cols['origin'] as String,
-            'media_id': cols['media_id'] as String,
-            'digest': cols['digest'] as String,
-          },
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
+        await txn.insert('desktop_committed_media', {
+          'origin': cols['origin'] as String,
+          'media_id': cols['media_id'] as String,
+          'digest': cols['digest'] as String,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
 
       final existingEvents = await txn.query(

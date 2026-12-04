@@ -22,6 +22,8 @@ import 'package:media_service_app/services/media_processing_engine.dart';
 import 'package:media_service_app/services/worker_api_service.dart';
 import 'package:flutter/widgets.dart';
 import 'package:media_service_app/pages/media_page.dart';
+import 'package:media_service_app/pages/bucket_page.dart';
+import 'package:media_service_app/pages/dashboard_page.dart';
 import 'package:media_service_app/pages/settings_page.dart';
 import 'package:media_service_app/services/production_media_reader.dart';
 import 'package:media_service_app/services/desktop_image_runs.dart';
@@ -96,15 +98,16 @@ class _PublishFixture extends ProductionMediaReader {
   bool fail = true;
 
   @override
-  Future<void> publishZip({
+  Future<Set<String>> publishArchive({
     required File file,
     required String digest,
-    required Map<String, String> source,
-    required List<Map<String, Object>> images,
+    required List<Map<String, Object>> listings,
+    required Set<String> expectedIds,
   }) async {
     uploadedZip = file;
     expect(await file.exists(), isTrue);
-    expect(source['listingId'], '123');
+    expect((listings.single['source'] as Map)['listingId'], '123');
+    final images = listings.single['images'] as List;
     expect(images, hasLength(2));
     expect(digest, hasLength(64));
     final archive = ZipDecoder().decodeBytes(await file.readAsBytes());
@@ -117,6 +120,7 @@ class _PublishFixture extends ProductionMediaReader {
         'Publication temporarily unavailable.',
       );
     }
+    return expectedIds;
   }
 }
 
@@ -670,7 +674,7 @@ void main() {
     }
     await go(pauseAfterFirst: false);
     expect(reader.downloads, [0, 1]);
-    final publisher = _PublishFixture()..canPublish = true;
+    final publisher = _PublishFixture()..canPublishArchive = true;
     addTearDown(publisher.close);
     final verified = {
       for (final entry in ready.outputs.entries)
@@ -707,12 +711,10 @@ void main() {
       if (uploadPool.syncStatus case final status?) stages.add(status);
     });
     await uploadPool.syncNow();
-    expect(stages, contains('Preparing ZIP for batch 1 of 1…'));
+    expect(stages, contains('Preparing one ZIP for 2 images…'));
     expect(
       stages,
-      contains(
-        'Uploading batch 1 of 1 and waiting for production confirmation…',
-      ),
+      contains('Uploading ZIP and waiting for production confirmation…'),
     );
     expect(
       uploadPool.syncStatus,
@@ -730,6 +732,57 @@ void main() {
     expect(uploadPool.syncTotal, 2);
     expect(await runs.countUploadImages(), 0);
     expect((await runs.recent()).single.status, 'Synced to production');
+  });
+
+  testWidgets('Dashboard shows actual listing progress and idle state', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 950);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final active = BucketItem(
+      feed: MediaFeed.property,
+      isActive: true,
+      record: MediaReportRecord.fromJson({
+        'external_id': '2995097',
+        'provider': 'prop data',
+        'public_source_id': '232142',
+        'image_total': 5,
+      }),
+      run: DesktopImageRun.fromRow({
+        'key': 'test-listing',
+        'title': 'Test listing',
+        'status': 'Processing',
+        'expected': 5,
+        'updated_at': '2026-12-04T00:00:00Z',
+        'outputs': '{"0":[],"1":[]}',
+        'media_ids': '{}',
+      }),
+    );
+    Widget screen({List<BucketItem> items = const [], bool stopping = false}) =>
+        ShadApp(
+          home: DashboardPage(
+            config: ProcessingConfig.defaults(2),
+            deviceInfo: null,
+            bucket: items,
+            isProcessing: items.isNotEmpty,
+            isStopping: stopping,
+          ),
+        );
+    await tester.pumpWidget(screen());
+    expect(find.text('Expected images'), findsOneWidget);
+    expect(find.text('Images left'), findsNothing);
+    expect(
+      find.text('Select a listing in Media or click Start.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Throughput:'), findsNothing);
+    await tester.pumpWidget(screen(items: [active]));
+    expect(find.text('Test listing · 232142'), findsOneWidget);
+    expect(find.text('2 of 5 images processed on this device'), findsOneWidget);
+    await tester.pumpWidget(screen(items: [active], stopping: true));
+    expect(find.text('Stopping after current bucket'), findsOneWidget);
   });
 
   testWidgets('Settings shows active sync progress and the outcome', (
@@ -812,6 +865,10 @@ void main() {
   testWidgets('returning old outputs to Media removes them from Done', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final reader = _MediaReportFixture();
     addTearDown(reader.close);
     final mediaKey = GlobalKey<MediaPageState>();
@@ -824,7 +881,10 @@ void main() {
           'expected': 5,
           'updated_at': '2026-12-02T00:00:00Z',
           'outputs': jsonEncode({for (var i = 0; i < 5; i++) '$i': []}),
-          'media_ids': '{}',
+          'media_ids': jsonEncode({
+            for (var i = 0; i < 5; i++) '$i': 'image-$i',
+          }),
+          'listing_id': '232142',
           'error': error,
         });
     runs.history = [run('Processed locally')];
@@ -842,6 +902,11 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(totals.last, 5);
+    mediaKey.currentState!.setFilter(MediaReportFilter.ready);
+    await tester.pumpAndSettle();
+    expect(find.text('Listing ID'), findsOneWidget);
+    expect(find.text('232142'), findsNWidgets(5));
+    expect(find.widgetWithText(ShadButton, 'Preview'), findsNWidgets(5));
 
     runs.history = [
       run('Retry needed', error: 'Reprocess to verify the production source.'),

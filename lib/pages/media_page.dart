@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/services.dart' show TextInputAction;
 import 'package:flutter/widgets.dart';
+import 'package:material_ui/material_ui.dart' show SelectableText;
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../services/production_media_reader.dart';
@@ -1120,7 +1121,7 @@ class MediaPageState extends State<MediaPage> {
                             SizedBox(
                               width: 96,
                               child: Text(
-                                'Preview',
+                                'Listing ID',
                                 style: theme.textTheme.small,
                               ),
                             ),
@@ -1169,16 +1170,8 @@ class MediaPageState extends State<MediaPage> {
                             final slot = entry.slot;
                             final listingId = run.listingId.isNotEmpty
                                 ? run.listingId
-                                : (entry.record != null
-                                      ? entry.record!.listingId
-                                      : '');
+                                : entry.record?.listingId ?? '';
                             final variants = run.variants(slot);
-                            final previewVariant = variants.isEmpty
-                                ? null
-                                : variants.firstWhere(
-                                    (v) => v.name.contains('thumbnail'),
-                                    orElse: () => variants.first,
-                                  );
                             return Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 16,
@@ -1188,74 +1181,9 @@ class MediaPageState extends State<MediaPage> {
                                 children: [
                                   SizedBox(
                                     width: 96,
-                                    child: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(6),
-                                        child: previewVariant != null
-                                            ? ((run.status ==
-                                                          'Synced to production' ||
-                                                      !File(
-                                                        previewVariant.path,
-                                                      ).existsSync()) &&
-                                                  run
-                                                      .remoteUrl(
-                                                        slot,
-                                                        previewVariant.name,
-                                                      )
-                                                      .isNotEmpty)
-                                                  ? Image.network(
-                                                      run.remoteUrl(
-                                                        slot,
-                                                        previewVariant.name,
-                                                      ),
-                                                      width: 76,
-                                                      height: 46,
-                                                      fit: BoxFit.cover,
-                                                      cacheWidth: 160,
-                                                      errorBuilder: (_, _, _) =>
-                                                          Container(
-                                                            width: 76,
-                                                            height: 46,
-                                                            color: colors.muted,
-                                                            child: Icon(
-                                                              LucideIcons.image,
-                                                              size: 18,
-                                                              color: colors
-                                                                  .mutedForeground,
-                                                            ),
-                                                          ),
-                                                    )
-                                                  : Image.file(
-                                                      File(previewVariant.path),
-                                                      width: 76,
-                                                      height: 46,
-                                                      fit: BoxFit.cover,
-                                                      cacheWidth: 160,
-                                                      errorBuilder: (_, _, _) =>
-                                                          Container(
-                                                            width: 76,
-                                                            height: 46,
-                                                            color: colors.muted,
-                                                            child: Icon(
-                                                              LucideIcons.image,
-                                                              size: 18,
-                                                              color: colors
-                                                                  .mutedForeground,
-                                                            ),
-                                                          ),
-                                                    )
-                                            : Container(
-                                                width: 76,
-                                                height: 46,
-                                                color: colors.muted,
-                                                child: Icon(
-                                                  LucideIcons.image,
-                                                  size: 18,
-                                                  color: colors.mutedForeground,
-                                                ),
-                                              ),
-                                      ),
+                                    child: SelectableText(
+                                      listingId.isEmpty ? '—' : listingId,
+                                      style: theme.textTheme.small,
                                     ),
                                   ),
                                   Expanded(
@@ -1276,9 +1204,7 @@ class MediaPageState extends State<MediaPage> {
                                           ),
                                           const SizedBox(height: 2),
                                           Text(
-                                            listingId.isNotEmpty
-                                                ? '${run.title} · Listing $listingId'
-                                                : run.title,
+                                            run.title,
                                             overflow: TextOverflow.ellipsis,
                                             style: theme.textTheme.muted,
                                           ),
@@ -1312,9 +1238,12 @@ class MediaPageState extends State<MediaPage> {
                                     width: 100,
                                     child: Align(
                                       alignment: Alignment.centerRight,
-                                      child: ShadButton.outline(
-                                        onPressed: () => _preview(run, slot),
-                                        child: const Text('Preview'),
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: ShadButton.outline(
+                                          onPressed: () => _preview(run, slot),
+                                          child: const Text('Preview'),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1357,7 +1286,9 @@ class MediaPageState extends State<MediaPage> {
       builder: (context) => ShadDialog(
         title: Text(run.mediaId(slot)),
         description: Text(
-          synced ? 'Synced to production · Remote preview' : 'Awaiting publication',
+          synced
+              ? 'Synced to production · Remote preview'
+              : 'Awaiting publication',
         ),
         child: SizedBox(
           width: 620,
@@ -1506,7 +1437,9 @@ class MediaPageState extends State<MediaPage> {
                 controller: _searchController,
                 enabled: !_busy,
                 maxLength: 100,
-                placeholder: const Text('Search source ID or title'),
+                placeholder: const Text(
+                  'Search listing ID, source ID or title',
+                ),
                 onSubmitted: (value) => _applyFilters(() => _search = value),
               ),
             ),
