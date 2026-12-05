@@ -31,6 +31,10 @@ class DesktopSyncPool extends ChangeNotifier {
   final _origin = ProductionMediaReader.origin;
   List<LogEntry> logs = const [];
   int pending = 0;
+  Set<String> _activeBatchIds = const {};
+  int get waitingForNextBatch =>
+      (pending - _activeBatchIds.length).clamp(0, pending);
+  bool _autoRequested = false;
   int unverified = 0;
   bool syncing = false;
   bool reverting = false;
@@ -130,7 +134,10 @@ class DesktopSyncPool extends ChangeNotifier {
     ]);
     for (final run in candidates) {
       for (final slot in run.outputs.keys) {
-        if (committed.contains(run.mediaId(slot))) continue;
+        final mediaId = run.mediaId(slot);
+        if (committed.contains(mediaId) || _activeBatchIds.contains(mediaId)) {
+          continue;
+        }
         final source = run.outputs[slot]!.first['source'];
         if (source is! Map ||
             source['proof'] is! String ||
@@ -147,7 +154,7 @@ class DesktopSyncPool extends ChangeNotifier {
             ),
         ];
         pool.add((
-          mediaId: run.mediaId(slot),
+          mediaId: mediaId,
           title: run.title,
           listingId: run.listingId,
           runKey: run.key,
@@ -165,7 +172,13 @@ class DesktopSyncPool extends ChangeNotifier {
     if (_disposed) return;
     await _refreshCounts();
     _changed();
-    if (pending >= capacity && canPublish) unawaited(syncNow());
+    if (pending >= capacity && canPublish) {
+      if (syncing) {
+        _autoRequested = true;
+      } else {
+        unawaited(syncNow(automatic: true));
+      }
+    }
   }
 
   Future<void> revertProcessing() async {
@@ -190,12 +203,13 @@ class DesktopSyncPool extends ChangeNotifier {
     _changed();
   }
 
-  Future<void> syncNow() async {
+  Future<void> syncNow({bool automatic = false}) async {
     final reader = publisher;
     if (syncing || reverting || _disposed || reader == null) {
       return;
     }
     syncing = true;
+    _autoRequested = false;
     syncFailed = false;
     syncedImages = 0;
     syncTotal = pending.clamp(0, capacity);
@@ -212,18 +226,26 @@ class DesktopSyncPool extends ChangeNotifier {
         }
       }
       await runs.requeueUnavailableOutputs();
-      var retryAfterConflict = false;
-      do {
-        retryAfterConflict = false;
+      var requireFullBatch = automatic;
+      while (!_disposed && publisher == reader) {
         final images = await items();
-        syncTotal = images.length;
-        syncedImages = 0;
+        if (requireFullBatch && images.length < capacity) {
+          await _refreshCounts();
+          if (syncedImages == 0) {
+            syncTotal = 0;
+            _showSyncStatus('Waiting for 500 ready images.');
+          }
+          return;
+        }
         if (images.isEmpty) {
           await _refreshCounts();
           _showSyncStatus('No verified images are ready to sync.');
           return;
         }
 
+        _activeBatchIds = images.map((image) => image.mediaId).toSet();
+        syncTotal = images.length;
+        syncedImages = 0;
         final batches = <String, List<SyncPoolItem>>{};
         for (final image in images) {
           batches.putIfAbsent(image.runKey, () => []).add(image);
@@ -259,12 +281,7 @@ class DesktopSyncPool extends ChangeNotifier {
           for (final image in images) image.mediaId: image.variants,
         };
         final workspacePath = runs.database.workspace.rootPath;
-        final zip = await Isolate.run(
-          () => ZipService(
-            workspace: WorkspaceManager(customRootPath: workspacePath),
-            storage: const StorageService(),
-          ).packageFiles(jobId: 'sync-archive', allocatedImages: allocation),
-        );
+        final zip = await _packageArchive(workspacePath, allocation);
         if (_disposed || publisher != reader) return;
         reference = zip.sha256Digest.substring(0, 16);
         final previousUpload = _lastUploadStarted;
@@ -279,16 +296,17 @@ class DesktopSyncPool extends ChangeNotifier {
         }
         if (_disposed || publisher != reader) return;
         _lastUploadStarted = _uploadClock.elapsed;
-        _showSyncStatus(
-          'Uploading ZIP and waiting for production confirmation…',
-        );
+        _showSyncStatus('Uploading one ZIP for $syncTotal images…');
         final Set<String> committed;
         try {
           committed = await reader.publishArchive(
             file: File(zip.zipPath),
             digest: zip.sha256Digest,
             listings: listings,
-            expectedIds: images.map((image) => image.mediaId).toSet(),
+            expectedIds: _activeBatchIds,
+            onArchiveSent: () => _showSyncStatus(
+              'ZIP sent. Waiting for production to confirm $syncTotal images…',
+            ),
           );
         } on ArchiveListingConflict catch (error) {
           final keys = images
@@ -303,13 +321,13 @@ class DesktopSyncPool extends ChangeNotifier {
             'Returned ${keys.length} listings to Pending because their production images changed.',
             reference,
           );
-          retryAfterConflict = pending > 0;
-          _showSyncStatus(
-            pending > 0
-                ? 'Retrying the remaining images…'
-                : 'Conflicting listings were returned to Media.',
-          );
-          if (!retryAfterConflict) break;
+          _activeBatchIds = const {};
+          await File(zip.zipPath).delete();
+          if (pending == 0) {
+            syncTotal = 0;
+            _showSyncStatus('Conflicting listings were returned to Media.');
+            return;
+          }
           continue;
         }
         _showSyncStatus('Saving the production receipt…');
@@ -324,6 +342,7 @@ class DesktopSyncPool extends ChangeNotifier {
             entry.key: entry.value.map((image) => image.mediaId).toList(),
         }, zip.sha256Digest);
         syncedImages = images.length;
+        _activeBatchIds = const {};
         String? cleanupWarning;
         try {
           await File(zip.zipPath).delete();
@@ -341,9 +360,8 @@ class DesktopSyncPool extends ChangeNotifier {
           await record(LogLevel.warn, cleanupWarning, reference);
         }
         _showSyncStatus('Sync complete.');
-      } while (!_disposed &&
-          publisher == reader &&
-          (retryAfterConflict || pending >= capacity));
+        requireFullBatch = true;
+      }
     } on ProductionMediaException catch (error) {
       await _showFailure(error.message, reference);
     } on FormatException catch (error) {
@@ -360,9 +378,28 @@ class DesktopSyncPool extends ChangeNotifier {
       );
     } finally {
       syncing = false;
+      _activeBatchIds = const {};
+      final startNext =
+          _autoRequested &&
+          pending >= capacity &&
+          !syncFailed &&
+          !_disposed &&
+          publisher == reader;
+      _autoRequested = false;
       _changed();
+      if (startNext) unawaited(syncNow(automatic: true));
     }
   }
+
+  static Future<ZipPackageResult> _packageArchive(
+    String workspacePath,
+    Map<String, List<ZipVariant>> allocation,
+  ) => Isolate.run(
+    () => ZipService(
+      workspace: WorkspaceManager(customRootPath: workspacePath),
+      storage: const StorageService(),
+    ).packageFiles(jobId: 'sync-archive', allocatedImages: allocation),
+  );
 
   Future<void> _showFailure(String message, String reference) async {
     syncFailed = true;

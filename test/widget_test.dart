@@ -104,8 +104,10 @@ class _PublishFixture extends ProductionMediaReader {
     required String digest,
     required List<Map<String, Object>> listings,
     required Set<String> expectedIds,
+    void Function()? onArchiveSent,
   }) async {
     uploadedZip = file;
+    onArchiveSent?.call();
     expect(await file.exists(), isTrue);
     expect((listings.single['source'] as Map)['listingId'], '123');
     final images = listings.single['images'] as List;
@@ -179,14 +181,73 @@ class _ThresholdPool extends DesktopSyncPool {
 
   final upload = Completer<void>();
   var starts = 0;
+  bool? startedAutomatically;
 
   @override
   bool get canPublish => true;
 
   @override
-  Future<void> syncNow() {
+  Future<void> syncNow({bool automatic = false}) {
     starts++;
+    startedAutomatically = automatic;
     return upload.future;
+  }
+}
+
+class _ArchiveSnapshotRuns extends DesktopImageRuns {
+  _ArchiveSnapshotRuns(super.database);
+
+  final listings = <DesktopImageRun>[];
+  final confirmed = <String>{};
+
+  @override
+  Future<void> requeueUnavailableOutputs() async {}
+
+  @override
+  Future<int> countUploadImages({bool verifiedOnly = false}) async => listings
+      .expand((run) => run.mediaIds.values)
+      .where((id) => !confirmed.contains(id))
+      .length;
+
+  @override
+  Future<List<DesktopImageRun>> uploadCandidates({
+    bool verifiedOnly = false,
+  }) async => List.of(listings);
+
+  @override
+  Future<Set<String>> committedIds(List<String> candidates) async =>
+      confirmed.intersection(candidates.toSet());
+
+  @override
+  Future<void> saveArchiveCommit(
+    Map<String, List<String>> published,
+    String digest,
+  ) async {
+    confirmed.addAll(published.values.expand((ids) => ids));
+  }
+}
+
+class _PausedArchivePublisher extends ProductionMediaReader {
+  final uploaded = Completer<Set<String>>();
+  final release = Completer<void>();
+
+  @override
+  Future<Set<String>> publishArchive({
+    required File file,
+    required String digest,
+    required List<Map<String, Object>> listings,
+    required Set<String> expectedIds,
+    void Function()? onArchiveSent,
+  }) async {
+    final zip = ZipDecoder().decodeBytes(await file.readAsBytes());
+    expect(
+      zip.files,
+      hasLength(1001),
+    ); // 500 images, two variants each, and the manifest.
+    uploaded.complete(expectedIds);
+    onArchiveSent?.call();
+    await release.future;
+    return expectedIds;
   }
 }
 
@@ -739,6 +800,10 @@ void main() {
     await uploadPool.refresh();
     expect(uploadPool.pending, 2);
     expect(uploadPool.unverified, 0);
+    await uploadPool.syncNow(automatic: true);
+    expect(publisher.uploadedZip, isNull);
+    expect(uploadPool.waitingForNextBatch, 2);
+    expect(uploadPool.syncStatus, 'Waiting for 500 ready images.');
     final stages = <String>{};
     uploadPool.addListener(() {
       if (uploadPool.syncStatus case final status?) stages.add(status);
@@ -747,7 +812,7 @@ void main() {
     expect(stages, contains('Preparing one ZIP for 2 images…'));
     expect(
       stages,
-      contains('Uploading ZIP and waiting for production confirmation…'),
+      contains('ZIP sent. Waiting for production to confirm 2 images…'),
     );
     expect(
       uploadPool.syncStatus,
@@ -776,9 +841,91 @@ void main() {
     runs.queuedImages = 500;
     await pool.listingCompleted().timeout(const Duration(seconds: 1));
     expect(pool.starts, 1);
+    expect(pool.startedAutomatically, isTrue);
     expect(pool.upload.isCompleted, isFalse);
     pool.upload.complete();
   });
+
+  test(
+    'one automatic ZIP freezes 500 images and leaves new outputs queued',
+    () async {
+      final dir = await Directory.systemTemp.createTemp(
+        'findmy-archive-snapshot-',
+      );
+      final db = DatabaseService(
+        workspace: WorkspaceManager(customRootPath: dir.path),
+        inMemory: true,
+      );
+      final runs = _ArchiveSnapshotRuns(db);
+      final pool = DesktopSyncPool(runs);
+      final publisher = _PausedArchivePublisher()..canPublishArchive = true;
+      pool.publisher = publisher;
+      addTearDown(() async {
+        pool.dispose();
+        publisher.close();
+        await db.close();
+        await dir.delete(recursive: true);
+      });
+
+      final variant = File('${dir.path}/fixture.webp');
+      final bytes = List<int>.filled(24, 1);
+      await variant.writeAsBytes(bytes);
+      final digest = const StorageService().sha256Bytes(bytes);
+      DesktopImageRun listing(int i) => DesktopImageRun.fromRow({
+        'key': 'listing-$i',
+        'title': 'Fixture $i',
+        'status': 'Processed locally',
+        'expected': 5,
+        'updated_at': '2026-12-05T00:00:00Z',
+        'listing_id': '$i',
+        'media_ids': jsonEncode({
+          for (var slot = 0; slot < 5; slot++)
+            '$slot':
+                'media_${(i * 5 + slot).toRadixString(16).padLeft(32, '0')}',
+        }),
+        'outputs': jsonEncode({
+          for (var slot = 0; slot < 5; slot++)
+            '$slot': [
+              for (final name in ['banner.webp', 'thumbnail.webp'])
+                {
+                  'name': name,
+                  'path': variant.path,
+                  'bytes': bytes.length,
+                  'sha256': digest,
+                  'source': {
+                    'vertical': 'property',
+                    'provider': 'prop data',
+                    'id': '$i',
+                    'listingId': '$i',
+                    'proof': '0' * 64,
+                  },
+                },
+            ],
+        }),
+      });
+
+      runs.listings.addAll(List.generate(100, listing));
+      final upload = pool.syncNow(automatic: true);
+      final sent = await Future.any([
+        publisher.uploaded.future,
+        upload.then<Set<String>>(
+          (_) => throw StateError(
+            pool.syncStatus ?? "Sync finished before uploading.",
+          ),
+        ),
+      ]).timeout(const Duration(seconds: 15));
+      expect(sent, hasLength(500));
+      runs.listings.add(listing(100));
+      await pool.listingCompleted();
+      expect(pool.waitingForNextBatch, 5);
+      expect(await pool.items(), hasLength(5));
+      publisher.release.complete();
+      await upload;
+      expect(runs.confirmed, sent);
+      expect(pool.syncedImages, 500);
+      expect(pool.pending, 5);
+    },
+  );
 
   testWidgets('Dashboard shows actual listing progress and idle state', (
     tester,
@@ -1229,7 +1376,10 @@ void main() {
     expect(find.text('Production'), findsOneWidget);
     expect(find.text('STAGING'), findsNothing);
     expect(find.text('Local Workspace & SQLite'), findsOneWidget);
-    expect(find.text('0 / 500 images in upload pool'), findsOneWidget);
+    expect(
+      find.text('0 / 500 images waiting for the next ZIP'),
+      findsOneWidget,
+    );
     expect(find.text('View pool'), findsOneWidget);
     expect(find.text('Prepare ZIPs'), findsNothing);
     expect(

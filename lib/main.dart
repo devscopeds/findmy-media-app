@@ -362,8 +362,25 @@ class _MainShellState extends State<MainShell> {
     super.dispose();
   }
 
+  DateTime? _lastNeonRefresh;
+
   void _neonChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final syncedAt = widget.neonSync?.lastSyncedAt;
+    if (syncedAt != null && syncedAt != _lastNeonRefresh) {
+      _lastNeonRefresh = syncedAt;
+      unawaited(
+        widget.uploadPool
+            .refresh()
+            .then((_) async {
+              if (mounted) await _mediaPageKey.currentState?.refreshLocalData();
+            })
+            .catchError((Object _) {
+              // The next app refresh can pick up the committed SQLite changes.
+            }),
+      );
+    }
+    setState(() {});
   }
 
   void _poolChanged() {
@@ -533,6 +550,8 @@ class _MainShellState extends State<MainShell> {
                         ? ('DB: Syncing…', FindMyTheme.amber)
                         : neon.connected
                         ? ('DB: Neon Connected', FindMyTheme.greenBright)
+                        : neon.reconnecting
+                        ? ('DB: Reconnecting…', FindMyTheme.amber)
                         : neon.error != null
                         ? ('DB: Error', const Color(0xFFEF4444))
                         : neon.configured

@@ -35,10 +35,10 @@ class MediaSessionStorage {
       try {
         final blob = item.ref.CredentialBlob;
         final size = item.ref.CredentialBlobSize;
-        if (size != 43 || blob == nullptr) {
+        if (size <= 0 || blob == nullptr) {
           throw StateError('The stored Media session is invalid.');
         }
-        return ascii.decode(blob.asTypedList(size));
+        return utf8.decode(blob.asTypedList(size));
       } finally {
         CredFree(item);
       }
@@ -56,7 +56,7 @@ class MediaSessionStorage {
     _requireWindows();
     using((arena) {
       final target = PWSTR(key.toNativeUtf16(allocator: arena));
-      final bytes = ascii.encode(value);
+      final bytes = utf8.encode(value);
       final blob = arena<Uint8>(bytes.length);
       final buffer = blob.asTypedList(bytes.length)..setAll(0, bytes);
       final item = arena<CREDENTIAL>();

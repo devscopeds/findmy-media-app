@@ -102,6 +102,7 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = ShadTheme.of(context);
     final pool = uploadPool;
+    final waiting = pool?.waitingForNextBatch ?? 0;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -118,17 +119,16 @@ class SettingsPage extends StatelessWidget {
               Text('Production sync', style: theme.textTheme.large),
               const SizedBox(height: 8),
               Text(
-                '${math.min(uploadPool?.pending ?? 0, DesktopSyncPool.capacity)} / ${DesktopSyncPool.capacity} images in upload pool',
+                '${math.min(waiting, DesktopSyncPool.capacity)} / ${DesktopSyncPool.capacity} images waiting for the next ZIP',
               ),
               const SizedBox(height: 8),
               ShadProgress(
-                value: ((uploadPool?.pending ?? 0) / DesktopSyncPool.capacity)
-                    .clamp(0.0, 1.0),
+                value: (waiting / DesktopSyncPool.capacity).clamp(0.0, 1.0),
                 minHeight: 6,
               ),
-              if ((uploadPool?.pending ?? 0) > DesktopSyncPool.capacity)
+              if (waiting > DesktopSyncPool.capacity)
                 Text(
-                  '${uploadPool!.pending - DesktopSyncPool.capacity} more images waiting locally.',
+                  '${waiting - DesktopSyncPool.capacity} more images waiting locally.',
                 ),
               const SizedBox(height: 8),
               Text(
@@ -196,7 +196,7 @@ class SettingsPage extends StatelessWidget {
                     child: const Text('Revert processing'),
                   ),
                   ShadButton.outline(
-                    onPressed: (pool?.pending ?? 0) > 0
+                    onPressed: waiting > 0
                         ? () => _showPool(context, pool!)
                         : null,
                     child: const Text('View pool'),
@@ -646,7 +646,11 @@ class _NeonDbCardState extends State<_NeonDbCard> {
                   : colors.secondaryForeground);
         final badgeLabel = neon.syncing
             ? 'Syncing…'
-            : (neon.connected ? 'Connected' : 'Not connected');
+            : neon.connected
+            ? 'Connected'
+            : neon.reconnecting
+            ? 'Reconnecting…'
+            : 'Not connected';
 
         return ShadCard(
           padding: const EdgeInsets.all(18),

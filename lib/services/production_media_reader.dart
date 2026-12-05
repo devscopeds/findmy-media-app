@@ -213,8 +213,11 @@ class ProductionMediaReader {
   }
 
   Future<bool> resume() async {
-    _token = await _storage.read(key: _storageKey);
-    if (_token == null) return false;
+    final saved = await _storage.read(key: _storageKey);
+    if (saved == null || !RegExp(r'^[a-zA-Z0-9_-]{43}$').hasMatch(saved)) {
+      return false;
+    }
+    _token = saved;
     try {
       await refreshCapabilities();
       return true;
@@ -236,6 +239,7 @@ class ProductionMediaReader {
     required String digest,
     required List<Map<String, Object>> listings,
     required Set<String> expectedIds,
+    void Function()? onArchiveSent,
   }) async {
     final metadata = utf8.encode(
       jsonEncode({'digest': digest, 'listings': listings}),
@@ -245,6 +249,7 @@ class ProductionMediaReader {
     final bytes = await _responseBytes(
       '$_prefix/publish-archive',
       method: 'POST',
+      onArchiveSent: onArchiveSent,
       archive: (
         file: file,
         metadata: metadata,
@@ -414,6 +419,7 @@ class ProductionMediaReader {
     ({File file, List<int> metadata, Uint8List prefix, int length})? archive,
     bool binary = false,
     void Function(HttpHeaders)? onHeaders,
+    void Function()? onArchiveSent,
   }) async {
     if (!allowsOrigin(origin, debug: kDebugMode)) {
       throw const ProductionMediaException(
@@ -452,6 +458,7 @@ class ProductionMediaReader {
           await request
               .addStream(archive.file.openRead())
               .timeout(const Duration(minutes: 5));
+          onArchiveSent?.call();
         } on TimeoutException {
           request.abort();
           throw const ProductionMediaException(

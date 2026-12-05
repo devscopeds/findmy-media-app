@@ -1,8 +1,29 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_service_app/services/production_media_reader.dart';
 import 'package:media_service_app/services/media_session_storage.dart';
+import 'package:media_service_app/services/neon_sync_service.dart';
+import 'package:media_service_app/core/database/database_service.dart';
+import 'package:media_service_app/core/storage/workspace_manager.dart';
+
+class _MemoryStorage extends MediaSessionStorage {
+  String? value;
+
+  @override
+  Future<String?> read({required String key}) async => value;
+
+  @override
+  Future<void> write({required String key, required String value}) async {
+    this.value = value;
+  }
+
+  @override
+  Future<void> delete({required String key}) async {
+    value = null;
+  }
+}
 
 void main() {
   test(
@@ -16,11 +37,40 @@ void main() {
       expect(await storage.read(key: key), isNull);
       await storage.write(key: key, value: token);
       expect(await const MediaSessionStorage().read(key: key), token);
+      const url =
+          'postgresql://fixture:secret@localhost/neondb?sslmode=require';
+      await storage.write(key: key, value: url);
+      expect(await const MediaSessionStorage().read(key: key), url);
       await storage.delete(key: key);
       expect(await storage.read(key: key), isNull);
     },
     skip: !Platform.isWindows,
   );
+  test('a saved Neon URL retries after a lost connection', () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    var attempts = 0;
+    final retried = Completer<void>();
+    server.listen((client) {
+      if (++attempts == 2) retried.complete();
+      client.destroy();
+    });
+    final storage = _MemoryStorage();
+    final service = NeonSyncService(storage: storage);
+    addTearDown(service.dispose);
+    final db = DatabaseService(workspace: WorkspaceManager(), inMemory: true);
+    final url =
+        'postgresql://fixture@127.0.0.1:${server.port}/neondb?sslmode=disable';
+    expect(await service.connect(url, db), isFalse);
+    expect(await storage.read(key: 'ignored'), url);
+    expect(service.configured, isTrue);
+    expect(service.reconnecting, isTrue);
+    await retried.future.timeout(const Duration(seconds: 12));
+    await service.disconnect();
+    expect(service.configured, isFalse);
+    expect(service.reconnecting, isFalse);
+  });
+
   test(
     'production report requests use the matching read-only filter and route',
     () {

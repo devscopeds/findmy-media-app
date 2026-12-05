@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:postgres/postgres.dart';
@@ -24,10 +26,14 @@ class NeonSyncService extends ChangeNotifier {
   String? _error;
   String? _statusMessage;
   DateTime? _lastSyncedAt;
+  Future<bool>? _syncOperation;
+  Timer? _retryTimer;
+  int _retryAttempt = 0;
 
   bool get configured => _url != null && _url!.isNotEmpty;
   bool get connected => _connected;
   bool get syncing => _syncing;
+  bool get reconnecting => _retryTimer?.isActive ?? false;
   String? get error => _error;
   String? get statusMessage => _statusMessage;
   DateTime? get lastSyncedAt => _lastSyncedAt;
@@ -92,12 +98,15 @@ class NeonSyncService extends ChangeNotifier {
   Future<void> init(DatabaseService database) async {
     try {
       final saved = await _storage.read(key: _storageKey);
-      if (saved == null || saved.trim().isEmpty) return;
-      _url = saved.trim();
-      _notify();
-      await connect(_url!, database, saveUrl: false);
+      if (!_disposed && saved != null && saved.trim().isNotEmpty) {
+        await connect(saved, database, saveUrl: false);
+      }
     } catch (_) {
-      // Keep app startup resilient if secure storage or network is unavailable.
+      if (!_disposed) {
+        _error =
+            'Could not read the saved Neon connection. Enter the URL again.';
+        _notify();
+      }
     }
   }
 
@@ -106,93 +115,115 @@ class NeonSyncService extends ChangeNotifier {
     DatabaseService database, {
     bool saveUrl = true,
   }) async {
-    if (_syncing) return false;
-    _error = null;
-    _statusMessage = 'Connecting to Neon PostgreSQL…';
-    _syncing = true;
-    _notify();
-
+    if (_disposed || _syncing) return false;
+    final url = rawUrl.trim();
     try {
-      final parsed = parseUrl(rawUrl);
-      await _closeConnection();
-      final conn = await Connection.open(
-        parsed.endpoint,
-        settings: ConnectionSettings(
-          sslMode: parsed.sslMode,
-          connectTimeout: const Duration(seconds: 15),
-          queryTimeout: const Duration(seconds: 30),
-        ),
-      );
-      _connection = conn;
-      _url = rawUrl.trim();
-      _connected = true;
-      await _ensureSchema(conn);
-      if (saveUrl) {
-        await _storage.write(key: _storageKey, value: _url!);
-      }
-      _statusMessage = 'Connected. Syncing with Neon…';
+      parseUrl(url);
+      if (saveUrl) await _storage.write(key: _storageKey, value: url);
+    } on FormatException catch (error) {
+      _error = error.message;
       _notify();
-      await _syncInternal(conn, database);
-      _lastSyncedAt = DateTime.now();
-      _statusMessage = 'Synced with Neon PostgreSQL.';
-      return true;
-    } on FormatException catch (e) {
-      _connected = false;
-      _error = e.message;
-      _statusMessage = null;
       return false;
-    } catch (e) {
-      _connected = false;
-      _error = 'Could not connect to Neon: $e';
-      _statusMessage = null;
-      await _closeConnection();
-      return false;
-    } finally {
-      _syncing = false;
+    } catch (_) {
+      _error = 'Could not save the Neon connection securely.';
       _notify();
+      return false;
     }
+    if (_disposed) return false;
+    if (_url != url) {
+      _url = url;
+      _connected = false;
+      _lastSyncedAt = null;
+      _retryAttempt = 0;
+      await _closeConnection();
+    }
+    return _startSync(database);
   }
 
   Future<void> syncNow(DatabaseService database) async {
-    if (_syncing || _url == null || _url!.isEmpty) return;
+    await _startSync(database);
+  }
+
+  Future<bool> _startSync(DatabaseService database) {
+    final active = _syncOperation;
+    if (active != null) return active;
+    final url = _url;
+    if (_disposed || url == null) return Future.value(false);
+    _retryTimer?.cancel();
+    _retryTimer = null;
+
+    // Install the shared future before notifying observers.
+    return _syncOperation = Future<bool>.microtask(() => _sync(database, url))
+        .whenComplete(() {
+          _syncOperation = null;
+          _syncing = false;
+          _notify();
+        });
+  }
+
+  Future<bool> _sync(DatabaseService database, String url) async {
+    if (_disposed || _url != url) return false;
     _syncing = true;
     _error = null;
-    _statusMessage = 'Syncing with Neon…';
+    _statusMessage = _connected ? 'Syncing with Neon…' : 'Connecting to Neon…';
     _notify();
 
     try {
       var conn = _connection;
       if (conn == null || !conn.isOpen) {
-        final parsed = parseUrl(_url!);
+        final parsed = parseUrl(url);
         conn = await Connection.open(
           parsed.endpoint,
           settings: ConnectionSettings(
             sslMode: parsed.sslMode,
-            connectTimeout: const Duration(seconds: 15),
+            connectTimeout: const Duration(seconds: 10),
             queryTimeout: const Duration(seconds: 30),
           ),
         );
+        if (_disposed || _url != url) {
+          await conn.close();
+          return false;
+        }
         _connection = conn;
-        _connected = true;
         await _ensureSchema(conn);
       }
+      if (_disposed || _url != url) return false;
       await _syncInternal(conn, database);
+      if (_disposed || _url != url) return false;
+      _connected = true;
+      _retryAttempt = 0;
       _lastSyncedAt = DateTime.now();
       _statusMessage = 'Synced with Neon PostgreSQL.';
-    } catch (e) {
+      return true;
+    } catch (error) {
       _connected = false;
-      _error = 'Neon sync failed: $e';
-      _statusMessage = null;
       await _closeConnection();
-    } finally {
-      _syncing = false;
-      _notify();
+      if (_disposed || _url != url) return false;
+
+      final code = error is ServerException ? error.code ?? '' : '';
+      if (code.startsWith('28') || code == '3D000' || code == '42501') {
+        _error = 'Neon rejected the saved database settings. Check the login and permissions.';
+        _statusMessage = null;
+        return false;
+      }
+      final delay = Duration(seconds: math.min(60, 5 << _retryAttempt));
+      _retryAttempt = math.min(_retryAttempt + 1, 4);
+      final network = error is SocketException || error is TimeoutException;
+      _statusMessage = network
+          ? 'Neon is unreachable. Retrying in ${delay.inSeconds} seconds.'
+          : 'Neon sync was interrupted. Retrying in ${delay.inSeconds} seconds.';
+      _retryTimer = Timer(delay, () => unawaited(_startSync(database)));
+      return false;
     }
   }
 
   Future<void> disconnect() async {
-    await _closeConnection();
     _url = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _retryAttempt = 0;
+    await _syncOperation;
+    await _closeConnection();
     _connected = false;
     _error = null;
     _statusMessage = null;
@@ -496,6 +527,7 @@ class NeonSyncService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _retryTimer?.cancel();
     unawaited(_closeConnection());
     super.dispose();
   }
