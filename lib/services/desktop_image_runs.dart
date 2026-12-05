@@ -145,6 +145,9 @@ class DesktopImageRuns {
 
   static const batchLimit = 20;
 
+  static int batchImageCount(Iterable<DesktopBatchItem> items) =>
+      items.fold(0, (total, item) => total + item.record.bucketImageCount);
+
   Future<RandomAccessFile?> tryLockProcessing() async {
     await database.database;
     final lockPath = p.join(
@@ -169,6 +172,18 @@ class DesktopImageRuns {
       Directory(database.workspace.originalsDir('desktop-$key'));
 
   File _readyMarker(String key) => File(p.join(_originals(key).path, 'ready'));
+
+  int cachedOriginalCount(DesktopBatchItem item) {
+    try {
+      return _readyMarker(keyFor(item.feed, item.record))
+          .readAsStringSync()
+          .split(',')
+          .where((slot) => int.tryParse(slot) != null)
+          .length;
+    } on FileSystemException {
+      return 0;
+    }
+  }
 
   bool originalsReady(DesktopBatchItem item) =>
       _readyMarker(keyFor(item.feed, item.record)).existsSync();
@@ -246,8 +261,8 @@ class DesktopImageRuns {
     List<DesktopBatchItem> items, {
     bool prefetch = false,
   }) async {
-    if (items.length > batchLimit) {
-      throw ArgumentError('Batch exceeds 20 listings.');
+    if (batchImageCount(items) > batchLimit) {
+      throw ArgumentError('Batch exceeds 20 images.');
     }
     final db = await database.database;
     if (items.isEmpty) {
@@ -377,6 +392,23 @@ class DesktopImageRuns {
     for (final entry in published.entries) {
       await _deleteCommittedLocalFiles(entry.key, entry.value.toSet());
     }
+  }
+
+  Future<void> requeueConflictingRuns(Set<String> keys) async {
+    await database.transaction((txn) async {
+      for (final key in keys) {
+        await txn.update(
+          'desktop_image_runs',
+          {
+            'status': 'Pending',
+            'error': null,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          where: "origin = ? AND key = ? AND status = 'Processed locally'",
+          whereArgs: [ProductionMediaReader.origin, key],
+        );
+      }
+    });
   }
 
   Future<void> requeueUnavailableOutputs() async {
@@ -623,10 +655,15 @@ class DesktopImageRuns {
       await save('Processing');
       final slots = await reader.pendingSlots(feed, record);
       if (slots.isEmpty) {
-        await save(
-          'Waiting',
-          'The feed has no downloadable pending originals.',
-        );
+        if (record.expected == 0) {
+          expected = 0;
+          await save('No images');
+        } else {
+          await save(
+            'Waiting',
+            'The feed has no downloadable pending originals.',
+          );
+        }
         return;
       }
       final needed = slots.toSet();

@@ -45,6 +45,8 @@ class MediaReportRecord {
         'processing' => 'Processing on server',
         'failed' => 'Failed',
         'upload_pending' => 'Pending',
+        'none' when ((json['image_total'] as num?)?.toInt() ?? 0) == 0 =>
+          'No images',
         _ => 'No status',
       };
 
@@ -55,6 +57,9 @@ class MediaReportRecord {
   final int ready;
   final int expected;
   final String status;
+
+  // The originals endpoint serves at most five slots per listing.
+  int get bucketImageCount => expected.clamp(0, 5);
 }
 
 class MediaReportPage {
@@ -125,6 +130,13 @@ class ProductionMediaException implements Exception {
 
   final String message;
   final bool needsSignIn;
+}
+
+class ArchiveListingConflict extends ProductionMediaException {
+  const ArchiveListingConflict(this.mediaIds)
+    : super('One or more listings changed in production.');
+
+  final Set<String> mediaIds;
 }
 
 class ProductionMediaReader {
@@ -468,7 +480,32 @@ class ProductionMediaReader {
     );
     if (method == 'DELETE' && response.statusCode == 204) return Uint8List(0);
     if (response.statusCode != 200) {
-      await response.drain<void>().timeout(const Duration(seconds: 5));
+      if (archive != null && response.statusCode == 409) {
+        final body = BytesBuilder(copy: false);
+        await for (final chunk in response.timeout(
+          const Duration(seconds: 5),
+        )) {
+          if (body.length + chunk.length > 64 * 1024) {
+            throw const ProductionMediaException(
+              'Production returned an invalid conflict response.',
+            );
+          }
+          body.add(chunk);
+        }
+        try {
+          final data = jsonDecode(utf8.decode(body.takeBytes()));
+          if (data is Map && data['conflictingMediaIds'] is List) {
+            final ids = (data['conflictingMediaIds'] as List)
+                .whereType<String>()
+                .toSet();
+            if (ids.isNotEmpty) throw ArchiveListingConflict(ids);
+          }
+        } on FormatException {
+          // Older gateways can return a non-JSON conflict response.
+        }
+      } else {
+        await response.drain<void>().timeout(const Duration(seconds: 5));
+      }
       if (response.statusCode == 401 && login == null) {
         _token = null;
         await _storage.delete(key: _storageKey);

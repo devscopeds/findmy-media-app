@@ -489,7 +489,7 @@ class _MainShellState extends State<MainShell> {
                   selectedIndex: _visibleIndex,
                   settingsOnly: _needsCloudDb,
                   activeWorkers: _bucketRunning
-                      ? _bucketActive
+                      ? _bucketItems.where((item) => item.isActive).length
                       : snapshot.activeWorkerCount,
                   completedCount: _localCompleted,
                   remainingCount: remaining,
@@ -499,7 +499,10 @@ class _MainShellState extends State<MainShell> {
                   ),
                   isProcessing:
                       _bucketRunning || snapshot.status == WorkerStatus.running,
-                  bucketCount: _bucketItems.length,
+                  bucketCount: _bucketItems.fold<int>(
+                    0,
+                    (total, item) => total + item.record.bucketImageCount,
+                  ),
                   bucketCapacity: 20,
                   onBucketTap: () => setState(() => _selectedIndex = 2),
                   onSelected: (index) {
@@ -554,7 +557,7 @@ class _MainShellState extends State<MainShell> {
                       showProcessingControls:
                           _productionAuthorized && !_needsCloudDb,
                       processingLabel: _bucketRunning
-                          ? '${_bucketStopping ? 'Finishing' : 'Processing'} ($_bucketActive)'
+                          ? '${_bucketStopping ? 'Finishing' : 'Processing'} ($_bucketActive images)'
                           : null,
                       onStart:
                           _productionAuthorized &&

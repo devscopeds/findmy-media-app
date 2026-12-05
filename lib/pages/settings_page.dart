@@ -133,7 +133,7 @@ class SettingsPage extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 pool?.canPublish == true
-                    ? 'Sync runs automatically at 1,000 images. Sync now also sends a smaller batch.'
+                    ? 'Sync starts at 500 images while processing continues. Sync now sends a smaller batch.'
                     : 'Sync now checks whether production accepts a single ZIP.',
                 style: theme.textTheme.muted,
               ),

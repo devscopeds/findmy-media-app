@@ -1,8 +1,11 @@
+import 'dart:async';
+import 'dart:isolate';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/storage/storage_service.dart';
+import '../core/storage/workspace_manager.dart';
 import '../models/service_state.dart';
 import 'desktop_image_runs.dart';
 import 'production_media_reader.dart';
@@ -21,7 +24,9 @@ typedef SyncPoolItem = ({
 class DesktopSyncPool extends ChangeNotifier {
   DesktopSyncPool(this.runs);
 
-  static const capacity = 1000;
+  static const capacity = 500;
+  final _uploadClock = Stopwatch()..start();
+  Duration? _lastUploadStarted;
   final DesktopImageRuns runs;
   final _origin = ProductionMediaReader.origin;
   List<LogEntry> logs = const [];
@@ -160,7 +165,7 @@ class DesktopSyncPool extends ChangeNotifier {
     if (_disposed) return;
     await _refreshCounts();
     _changed();
-    if (pending >= capacity && canPublish) await syncNow();
+    if (pending >= capacity && canPublish) unawaited(syncNow());
   }
 
   Future<void> revertProcessing() async {
@@ -207,93 +212,138 @@ class DesktopSyncPool extends ChangeNotifier {
         }
       }
       await runs.requeueUnavailableOutputs();
-      final images = await items();
-      syncTotal = images.length;
-      if (images.isEmpty) {
-        await _refreshCounts();
-        _showSyncStatus('No verified images are ready to sync.');
-        return;
-      }
+      var retryAfterConflict = false;
+      do {
+        retryAfterConflict = false;
+        final images = await items();
+        syncTotal = images.length;
+        syncedImages = 0;
+        if (images.isEmpty) {
+          await _refreshCounts();
+          _showSyncStatus('No verified images are ready to sync.');
+          return;
+        }
 
-      final batches = <String, List<SyncPoolItem>>{};
-      for (final image in images) {
-        batches.putIfAbsent(image.runKey, () => []).add(image);
-      }
-      final packer = ZipService(
-        workspace: runs.database.workspace,
-        storage: const StorageService(),
-      );
-      final listings = <Map<String, Object>>[];
-      for (final batch in batches.values) {
-        final source = Map<String, String>.of(batch.first.source)
-          ..remove('proof');
-        if (batch.any(
-          (image) => !mapEquals(
-            Map<String, String>.of(image.source)..remove('proof'),
-            source,
-          ),
-        )) {
+        final batches = <String, List<SyncPoolItem>>{};
+        for (final image in images) {
+          batches.putIfAbsent(image.runKey, () => []).add(image);
+        }
+        final listings = <Map<String, Object>>[];
+        for (final batch in batches.values) {
+          final source = Map<String, String>.of(batch.first.source)
+            ..remove('proof');
+          if (batch.any(
+            (image) => !mapEquals(
+              Map<String, String>.of(image.source)..remove('proof'),
+              source,
+            ),
+          )) {
+            throw const ProductionMediaException(
+              'A listing has inconsistent production source IDs. Reprocess the listing.',
+            );
+          }
+          listings.add({
+            'source': source,
+            'images': [
+              for (final image in batch)
+                {
+                  'mediaId': image.mediaId,
+                  'slot': image.slot,
+                  'proof': image.source['proof']!,
+                },
+            ],
+          });
+        }
+        _showSyncStatus('Preparing one ZIP for ${images.length} images…');
+        final allocation = {
+          for (final image in images) image.mediaId: image.variants,
+        };
+        final workspacePath = runs.database.workspace.rootPath;
+        final zip = await Isolate.run(
+          () => ZipService(
+            workspace: WorkspaceManager(customRootPath: workspacePath),
+            storage: const StorageService(),
+          ).packageFiles(jobId: 'sync-archive', allocatedImages: allocation),
+        );
+        if (_disposed || publisher != reader) return;
+        reference = zip.sha256Digest.substring(0, 16);
+        final previousUpload = _lastUploadStarted;
+        if (previousUpload != null) {
+          final wait =
+              const Duration(seconds: 13) -
+              (_uploadClock.elapsed - previousUpload);
+          if (wait > Duration.zero) {
+            _showSyncStatus('ZIP ready. Waiting for the next upload window…');
+            await Future<void>.delayed(wait);
+          }
+        }
+        if (_disposed || publisher != reader) return;
+        _lastUploadStarted = _uploadClock.elapsed;
+        _showSyncStatus(
+          'Uploading ZIP and waiting for production confirmation…',
+        );
+        final Set<String> committed;
+        try {
+          committed = await reader.publishArchive(
+            file: File(zip.zipPath),
+            digest: zip.sha256Digest,
+            listings: listings,
+            expectedIds: images.map((image) => image.mediaId).toSet(),
+          );
+        } on ArchiveListingConflict catch (error) {
+          final keys = images
+              .where((image) => error.mediaIds.contains(image.mediaId))
+              .map((image) => image.runKey)
+              .toSet();
+          if (keys.isEmpty) rethrow;
+          await runs.requeueConflictingRuns(keys);
+          await _refreshCounts();
+          await record(
+            LogLevel.warn,
+            'Returned ${keys.length} listings to Pending because their production images changed.',
+            reference,
+          );
+          retryAfterConflict = pending > 0;
+          _showSyncStatus(
+            pending > 0
+                ? 'Retrying the remaining images…'
+                : 'Conflicting listings were returned to Media.',
+          );
+          if (!retryAfterConflict) break;
+          continue;
+        }
+        _showSyncStatus('Saving the production receipt…');
+        if (committed.length != images.length ||
+            images.any((image) => !committed.contains(image.mediaId))) {
           throw const ProductionMediaException(
-            'A listing has inconsistent production source IDs. Reprocess the listing.',
+            'The archive receipt was incomplete.',
           );
         }
-        listings.add({
-          'source': source,
-          'images': [
-            for (final image in batch)
-              {
-                'mediaId': image.mediaId,
-                'slot': image.slot,
-                'proof': image.source['proof']!,
-              },
-          ],
-        });
-      }
-      _showSyncStatus('Preparing one ZIP for ${images.length} images…');
-      final zip = await packer.packageFiles(
-        jobId: 'sync-archive',
-        allocatedImages: {
-          for (final image in images) image.mediaId: image.variants,
-        },
-      );
-      if (_disposed) return;
-      reference = zip.sha256Digest.substring(0, 16);
-      _showSyncStatus('Uploading ZIP and waiting for production confirmation…');
-      final committed = await reader.publishArchive(
-        file: File(zip.zipPath),
-        digest: zip.sha256Digest,
-        listings: listings,
-        expectedIds: images.map((image) => image.mediaId).toSet(),
-      );
-      _showSyncStatus('Saving the production receipt…');
-      if (committed.length != images.length ||
-          images.any((image) => !committed.contains(image.mediaId))) {
-        throw const ProductionMediaException(
-          'The archive receipt was incomplete.',
+        await runs.saveArchiveCommit({
+          for (final entry in batches.entries)
+            entry.key: entry.value.map((image) => image.mediaId).toList(),
+        }, zip.sha256Digest);
+        syncedImages = images.length;
+        String? cleanupWarning;
+        try {
+          await File(zip.zipPath).delete();
+        } on FileSystemException {
+          cleanupWarning =
+              'Production committed. The local ZIP could not be removed.';
+        }
+        await _refreshCounts();
+        await record(
+          LogLevel.info,
+          'VPS publication verified and production attachments committed for $syncedImages images',
+          reference,
         );
-      }
-      await runs.saveArchiveCommit({
-        for (final entry in batches.entries)
-          entry.key: entry.value.map((image) => image.mediaId).toList(),
-      }, zip.sha256Digest);
-      syncedImages = images.length;
-      String? cleanupWarning;
-      try {
-        await File(zip.zipPath).delete();
-      } on FileSystemException {
-        cleanupWarning =
-            'Production committed. The local ZIP could not be removed.';
-      }
-      await _refreshCounts();
-      await record(
-        LogLevel.info,
-        'VPS publication verified and production attachments committed for $syncedImages images',
-        reference,
-      );
-      if (cleanupWarning != null) {
-        await record(LogLevel.warn, cleanupWarning, reference);
-      }
-      _showSyncStatus('Sync complete.');
+        if (cleanupWarning != null) {
+          await record(LogLevel.warn, cleanupWarning, reference);
+        }
+        _showSyncStatus('Sync complete.');
+      } while (!_disposed &&
+          publisher == reader &&
+          (retryAfterConflict || pending >= capacity));
     } on ProductionMediaException catch (error) {
       await _showFailure(error.message, reference);
     } on FormatException catch (error) {

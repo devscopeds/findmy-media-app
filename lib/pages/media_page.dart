@@ -160,7 +160,10 @@ class MediaPageState extends State<MediaPage> {
       if (!mounted || !_authenticated) return;
       setState(() {
         if (!_bucketRunning) {
-          _cachedQueueSize = savedQueue.where(service.originalsReady).length;
+          _cachedQueueSize = savedQueue.fold(
+            0,
+            (total, item) => total + service.cachedOriginalCount(item),
+          );
         }
         if (reloadFiles && wasIdle && !_bucketRunning && _running == null) {
           _runs.clear();
@@ -206,6 +209,7 @@ class MediaPageState extends State<MediaPage> {
   Future<void> _process(MediaReportRecord record) async {
     if (!_authenticated ||
         widget.runs == null ||
+        record.bucketImageCount == 0 ||
         _stopRequested ||
         _pauseRequested) {
       return;
@@ -217,9 +221,13 @@ class MediaPageState extends State<MediaPage> {
       await _startBucket(first: item);
       return;
     }
-    if (_queuedKeys.length >= _bucketLimit) return;
     final enqueue = _enqueueActive;
     if (enqueue == null) {
+      if (DesktopImageRuns.batchImageCount(_startingRows) +
+              record.bucketImageCount >
+          _bucketLimit) {
+        return;
+      }
       setState(() {
         _startingRows.add(item);
         _queuedKeys.add(key);
@@ -272,17 +280,25 @@ class MediaPageState extends State<MediaPage> {
       while (!_stopRequested &&
           mounted &&
           _authenticated &&
-          items.length < _bucketLimit) {
+          DesktopImageRuns.batchImageCount(items) < _bucketLimit) {
         if (cursor < _records.length) {
           final record = _records[cursor++];
           final item = (feed: _feedFor(record), record: record);
           final key = keyFor(item);
           if ((selection.isEmpty ||
                   selection.contains((record.provider, record.sourceId))) &&
+              record.bucketImageCount > 0 &&
               record.status != 'Processing on server' &&
               _runs[key]?.status != 'Processed locally' &&
               _runs[key]?.status != 'Synced to production' &&
-              admitted.add(key)) {
+              !admitted.contains(key)) {
+            if (DesktopImageRuns.batchImageCount(items) +
+                    record.bucketImageCount >
+                _bucketLimit) {
+              cursor--;
+              return;
+            }
+            admitted.add(key);
             items.add(item);
           }
           continue;
@@ -319,8 +335,21 @@ class MediaPageState extends State<MediaPage> {
       }
       final bucket = await runs.restoreBatch();
       final queue = await runs.restoreBatch(prefetch: true);
-      admitted.addAll(bucket.map(keyFor));
-      queue.removeWhere((item) => !admitted.add(keyFor(item)));
+      // Older builds saved up to 20 listings per group. Excess listings
+      // remain pending and can be picked up from the feed again.
+      for (final group in [bucket, queue]) {
+        var images = 0;
+        group.removeWhere((item) {
+          final count = item.record.bucketImageCount;
+          if (count == 0 ||
+              images + count > _bucketLimit ||
+              !admitted.add(keyFor(item))) {
+            return true;
+          }
+          images += count;
+          return false;
+        });
+      }
 
       void showQueue() {
         if (mounted) {
@@ -328,7 +357,10 @@ class MediaPageState extends State<MediaPage> {
             _queuedKeys
               ..clear()
               ..addAll(queue.map(keyFor));
-            _cachedQueueSize = queue.where(runs.originalsReady).length;
+            _cachedQueueSize = queue.fold(
+              0,
+              (total, item) => total + runs.cachedOriginalCount(item),
+            );
           });
         }
       }
@@ -350,7 +382,12 @@ class MediaPageState extends State<MediaPage> {
       }
 
       Future<void> enqueue(DesktopBatchItem item) async {
-        if (queue.length >= _bucketLimit || !admitted.add(keyFor(item))) return;
+        final count = item.record.bucketImageCount;
+        if (count == 0 ||
+            DesktopImageRuns.batchImageCount(queue) + count > _bucketLimit ||
+            !admitted.add(keyFor(item))) {
+          return;
+        }
         queue.add(item);
         showQueue();
         try {
@@ -443,7 +480,7 @@ class MediaPageState extends State<MediaPage> {
             final item = bucket.first;
             final key = keyFor(item);
             setState(() {
-              _bucketSize = bucket.length;
+              _bucketSize = DesktopImageRuns.batchImageCount(bucket);
               _running = key;
             });
             widget.onBucketChanged?.call(true, _bucketSize, _stopRequested);
@@ -490,7 +527,7 @@ class MediaPageState extends State<MediaPage> {
           if (mounted) {
             setState(() {
               _running = null;
-              _bucketSize = bucket.length;
+              _bucketSize = DesktopImageRuns.batchImageCount(bucket);
             });
             widget.onBucketChanged?.call(true, _bucketSize, _stopRequested);
           }
@@ -1741,9 +1778,8 @@ class MediaPageState extends State<MediaPage> {
                                                                   ))
                                                           : (_stopRequested ||
                                                                     _pauseRequested ||
-                                                                    _queuedKeys
-                                                                            .length >=
-                                                                        _bucketLimit ||
+                                                                    record.bucketImageCount ==
+                                                                        0 ||
                                                                     _queuedKeys
                                                                         .contains(
                                                                           keyForRun,
@@ -1845,6 +1881,9 @@ class MediaPageState extends State<MediaPage> {
   );
 
   Widget _status(ShadThemeData theme, MediaReportRecord record) {
+    if (record.bucketImageCount == 0) {
+      return const ShadBadge.secondary(child: Text('No images'));
+    }
     final (icon, color) = switch (record.status) {
       'Ready' => (LucideIcons.circleCheck, const Color(0xFF22C55E)),
       'Processing on server' => (

@@ -126,6 +126,8 @@ class _PublishFixture extends ProductionMediaReader {
 }
 
 class _BatchReportFixture extends _MediaReportFixture {
+  _BatchReportFixture({this.imagesPerListing = 1});
+  final int imagesPerListing;
   int totalsReads = 0;
 
   @override
@@ -155,12 +157,37 @@ class _BatchReportFixture extends _MediaReportFixture {
           {
             'external_id': 'item-$i',
             'provider': 'prop data',
+            'image_total': imagesPerListing,
             'media_status': 'upload_pending',
           },
     ],
     'total': feed == MediaFeed.property ? 22 : 0,
     'pageSize': 22,
   });
+}
+
+class _ThresholdRuns extends _BatchRuns {
+  int queuedImages = 499;
+
+  @override
+  Future<int> countUploadImages({bool verifiedOnly = false}) async =>
+      queuedImages;
+}
+
+class _ThresholdPool extends DesktopSyncPool {
+  _ThresholdPool(super.runs);
+
+  final upload = Completer<void>();
+  var starts = 0;
+
+  @override
+  bool get canPublish => true;
+
+  @override
+  Future<void> syncNow() {
+    starts++;
+    return upload.future;
+  }
 }
 
 class _FixtureProcessingLock implements RandomAccessFile {
@@ -208,6 +235,10 @@ class _BatchRuns extends DesktopImageRuns {
   @override
   bool originalsReady(DesktopBatchItem item) =>
       cached.contains(item.record.sourceId);
+
+  @override
+  int cachedOriginalCount(DesktopBatchItem item) =>
+      originalsReady(item) ? item.record.bucketImageCount : 0;
 
   @override
   Future<bool> cacheOriginals(
@@ -736,6 +767,19 @@ void main() {
     expect((await runs.recent()).single.status, 'Synced to production');
   });
 
+  test('500 ready images trigger upload without blocking the worker', () async {
+    final runs = _ThresholdRuns();
+    final pool = _ThresholdPool(runs);
+    addTearDown(pool.dispose);
+    await pool.listingCompleted();
+    expect(pool.starts, 0);
+    runs.queuedImages = 500;
+    await pool.listingCompleted().timeout(const Duration(seconds: 1));
+    expect(pool.starts, 1);
+    expect(pool.upload.isCompleted, isFalse);
+    pool.upload.complete();
+  });
+
   testWidgets('Dashboard shows actual listing progress and idle state', (
     tester,
   ) async {
@@ -956,10 +1000,10 @@ void main() {
     expect(totals.last, 0);
   });
 
-  testWidgets('Stop drains the saved 20 listings without admitting more', (
+  testWidgets('Stop drains the 20-image bucket without admitting more', (
     tester,
   ) async {
-    final reader = _BatchReportFixture();
+    final reader = _BatchReportFixture(imagesPerListing: 5);
     final runs = _BatchRuns();
     final key = GlobalKey<MediaPageState>();
     addTearDown(reader.close);
@@ -979,24 +1023,26 @@ void main() {
     final processing = key.currentState!.startProcessing();
     await tester.pumpAndSettle();
     expect(runs.started, ['item-0']);
-    expect(runs.saved.length, 20);
-    expect(runs.cached, {'item-20', 'item-21'});
-    expect(find.text('2 / 20'), findsOneWidget);
+    expect(runs.saved.length, 4);
+    expect(runs.cached, {'item-4', 'item-5', 'item-6', 'item-7'});
+    expect(find.text('20 / 20'), findsNWidgets(2));
     final refresh = key.currentState!.refreshAll();
     await tester.pumpAndSettle();
     await refresh;
     expect(reader.totalsReads, 1);
     expect(runs.started, ['item-0']);
-    expect(runs.saved.length, 20);
+    expect(runs.saved.length, 4);
     key.currentState!.stopProcessing();
     runs.releaseFirst.complete();
     await tester.pumpAndSettle();
     await processing;
-    expect(runs.started, List.generate(20, (i) => 'item-$i'));
+    expect(runs.started, List.generate(4, (i) => 'item-$i'));
     expect(runs.saved, isEmpty);
     expect(runs.queued.map((item) => item.record.sourceId), [
-      'item-20',
-      'item-21',
+      'item-4',
+      'item-5',
+      'item-6',
+      'item-7',
     ]);
   });
   testWidgets(
@@ -1183,7 +1229,7 @@ void main() {
     expect(find.text('Production'), findsOneWidget);
     expect(find.text('STAGING'), findsNothing);
     expect(find.text('Local Workspace & SQLite'), findsOneWidget);
-    expect(find.text('0 / 1000 images in upload pool'), findsOneWidget);
+    expect(find.text('0 / 500 images in upload pool'), findsOneWidget);
     expect(find.text('View pool'), findsOneWidget);
     expect(find.text('Prepare ZIPs'), findsNothing);
     expect(

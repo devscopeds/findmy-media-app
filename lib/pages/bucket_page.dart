@@ -37,6 +37,10 @@ class BucketPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = ShadTheme.of(context);
     final colors = theme.colorScheme;
+    final imageCount = items.fold<int>(
+      0,
+      (total, item) => total + item.record.bucketImageCount,
+    );
     final activeCount = items.where((item) => item.isActive).length;
 
     return Padding(
@@ -54,18 +58,16 @@ class BucketPage extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       items.isEmpty
-                          ? 'Live 20-item processing bucket · Empty'
+                          ? 'No images in the processing bucket'
                           : isStopping
-                          ? 'Finishing current listing · ${items.length} / 20 in bucket'
-                          : 'Live 20-item processing bucket · $activeCount active · ${items.length} / 20 queued',
+                          ? 'Finishing current bucket · $imageCount / 20 images'
+                          : '$activeCount active listings · $imageCount / 20 images',
                       style: theme.textTheme.muted,
                     ),
                   ],
                 ),
               ),
-              ShadBadge.secondary(
-                child: Text('${items.length} / 20'),
-              ),
+              ShadBadge.secondary(child: Text('$imageCount / 20')),
             ],
           ),
           const SizedBox(height: 16),
@@ -129,7 +131,9 @@ class _BucketItemCard extends StatelessWidget {
         : record.listingSlug.replaceAll('-', ' ');
     final expected = (run?.expected ?? 0) > 0 ? run!.expected : record.expected;
     final completed = run?.completed ?? 0;
-    final progress = expected > 0 ? (completed / expected).clamp(0.0, 1.0) : 0.0;
+    final progress = expected > 0
+        ? (completed / expected).clamp(0.0, 1.0)
+        : 0.0;
     final statusLabel = item.isActive
         ? 'Processing'
         : (run?.status ?? 'Queued in bucket');
@@ -175,10 +179,7 @@ class _BucketItemCard extends StatelessWidget {
           ShadProgress(value: progress, minHeight: 5),
           if (run?.error != null) ...[
             const SizedBox(height: 8),
-            Text(
-              run!.error!,
-              style: TextStyle(color: colors.destructive),
-            ),
+            Text(run!.error!, style: TextStyle(color: colors.destructive)),
           ],
           if (item.isActive && (expected == 0 || completed < expected)) ...[
             const SizedBox(height: 12),
@@ -265,10 +266,7 @@ class _EncodedSlotRow extends StatelessWidget {
 }
 
 class _ProcessingSlotRow extends StatelessWidget {
-  const _ProcessingSlotRow({
-    required this.slotLabel,
-    required this.provider,
-  });
+  const _ProcessingSlotRow({required this.slotLabel, required this.provider});
 
   final String slotLabel;
   final String provider;
@@ -346,11 +344,7 @@ class _ArrowConnector extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 28,
-            height: 2,
-            color: theme.colorScheme.primary,
-          ),
+          Container(width: 28, height: 2, color: theme.colorScheme.primary),
           Icon(
             LucideIcons.arrowRight,
             size: 20,
