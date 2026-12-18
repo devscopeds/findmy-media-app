@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -87,6 +88,155 @@ typedef DesktopBatchItem = ({MediaFeed feed, MediaReportRecord record});
 class DesktopImageRuns {
   DesktopImageRuns(this.database);
   final DatabaseService database;
+  Future<bool> Function(bool Function() cancelled)? waitForCapacity;
+
+  static Map<String, Object> serializeItem(DesktopBatchItem item) => {
+    'feed': item.feed.name,
+    'external_id': item.record.sourceId,
+    'provider': item.record.provider,
+    'public_source_id': item.record.listingId,
+    'listing_slug': item.record.listingSlug,
+    'image_total': item.record.expected,
+  };
+
+  Future<void> clearProcessingRetry(String key) async {
+    await (await database.database).delete(
+      'desktop_processing_retries',
+      where: 'origin = ? AND key = ?',
+      whereArgs: [ProductionMediaReader.origin, key],
+    );
+  }
+
+  Future<void> scheduleProcessingRetry(
+    DesktopBatchItem item,
+    String error, {
+    Duration? retryAfter,
+    bool retryable = true,
+  }) async {
+    final db = await database.database;
+    final key = keyFor(item.feed, item.record);
+    final rows = await db.query(
+      'desktop_processing_retries',
+      where: 'origin = ? AND key = ?',
+      whereArgs: [ProductionMediaReader.origin, key],
+    );
+    final attempts = (rows.firstOrNull?['attempts'] as int? ?? 0) + 1;
+    var delay = Duration(seconds: 30 * (1 << (attempts - 1).clamp(0, 4)));
+    if (retryAfter != null && retryAfter > delay) delay = retryAfter;
+    await db.insert('desktop_processing_retries', {
+      'key': key,
+      'origin': ProductionMediaReader.origin,
+      'candidate': jsonEncode(serializeItem(item)),
+      'attempts': attempts,
+      'next_attempt_at': retryable && attempts < 5
+          ? DateTime.now().toUtc().add(delay).toIso8601String()
+          : null,
+      'error': error,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<DesktopBatchItem>> dueProcessingRetries({DateTime? now}) async {
+    final rows = await (await database.database).rawQuery(
+      '''
+      SELECT q.candidate FROM desktop_processing_retries q
+      JOIN desktop_image_runs r ON r.key=q.key AND r.origin=q.origin
+      WHERE q.origin=? AND q.next_attempt_at <= ? AND r.status IN ('Retry needed','Paused','Pending')
+      ORDER BY q.next_attempt_at LIMIT 20
+    ''',
+      [
+        ProductionMediaReader.origin,
+        (now ?? DateTime.now()).toUtc().toIso8601String(),
+      ],
+    );
+    return [
+      for (final row in rows)
+        () {
+          final data = jsonDecode(row['candidate'] as String) as Map;
+          return (
+            feed: MediaFeed.values.byName(data['feed'] as String),
+            record: MediaReportRecord.fromJson(data),
+          );
+        }(),
+    ];
+  }
+
+  Future<({int bytes, DateTime? oldest, int attention, int retrying})>
+  pipelineStats() async {
+    final db = await database.database;
+    final data = (await db.rawQuery(
+      '''
+      SELECT COALESCE(SUM(json_extract(variant.value, '\$.bytes')), 0) AS bytes,
+        MIN(r.updated_at) AS oldest
+      FROM desktop_image_runs r, json_each(r.outputs) output,
+        json_each(output.value) variant
+      JOIN json_each(r.media_ids) media ON media.key=output.key
+      WHERE r.origin=? AND r.status <> 'Synced to production'
+        AND NOT EXISTS (SELECT 1 FROM desktop_committed_media c
+          WHERE c.origin=r.origin AND c.media_id=media.value)
+    ''',
+      [ProductionMediaReader.origin],
+    )).single;
+    final attention =
+        (await db.rawQuery(
+              '''SELECT COUNT(*) AS count
+      FROM desktop_image_runs r WHERE r.origin=? AND r.status IN ('Retry needed','Waiting')
+        AND NOT EXISTS (SELECT 1 FROM desktop_processing_retries q
+          WHERE q.key=r.key AND q.origin=r.origin AND q.next_attempt_at IS NOT NULL)
+    ''',
+              [ProductionMediaReader.origin],
+            )).single['count']
+            as int;
+    final retrying =
+        (await db.rawQuery(
+              '''SELECT COUNT(*) AS count
+      FROM desktop_processing_retries q JOIN desktop_image_runs r ON r.key=q.key AND r.origin=q.origin
+      WHERE q.origin=? AND q.next_attempt_at IS NOT NULL AND r.status IN ('Retry needed','Paused')
+    ''',
+              [ProductionMediaReader.origin],
+            )).single['count']
+            as int;
+    return (
+      bytes: (data['bytes'] as num).toInt(),
+      oldest: DateTime.tryParse(data['oldest'] as String? ?? ''),
+      attention: attention,
+      retrying: retrying,
+    );
+  }
+
+  Future<void> recordUploadBatch(
+    String digest,
+    int images,
+    int bytes, {
+    required String state,
+    int? durationMs,
+  }) async {
+    final db = await database.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+    await db.rawInsert(
+      '''INSERT INTO desktop_upload_batches
+      (digest,origin,images,bytes,attempts,state,updated_at,duration_ms)
+      VALUES (?,?,?,?,1,?,?,?) ON CONFLICT(digest) DO UPDATE SET
+        attempts=attempts+CASE WHEN excluded.state='uploading' THEN 1 ELSE 0 END,
+        state=excluded.state, updated_at=excluded.updated_at, duration_ms=excluded.duration_ms
+    ''',
+      [
+        digest,
+        ProductionMediaReader.origin,
+        images,
+        bytes,
+        state,
+        now,
+        durationMs,
+      ],
+    );
+    await db.rawDelete(
+      '''DELETE FROM desktop_upload_batches WHERE digest IN (
+      SELECT digest FROM desktop_upload_batches WHERE origin=?
+      ORDER BY updated_at DESC LIMIT -1 OFFSET 1000)
+    ''',
+      [ProductionMediaReader.origin],
+    );
+  }
 
   String get _lastRunnerPath =>
       p.join(database.workspace.dataDir, 'desktop-last-run.json');
@@ -199,7 +349,14 @@ class DesktopImageRuns {
     if (slots.isEmpty) return false;
     for (final slot in slots) {
       if (stopping()) return false;
-      await _original(reader, item.feed, item.record, key, slot);
+      await _original(
+        reader,
+        item.feed,
+        item.record,
+        key,
+        slot,
+        cancelled: stopping,
+      );
     }
     await _readyMarker(key).writeAsString(slots.join(','), flush: true);
     return true;
@@ -210,8 +367,9 @@ class DesktopImageRuns {
     MediaFeed feed,
     MediaReportRecord record,
     String key,
-    int slot,
-  ) async {
+    int slot, {
+    bool Function()? cancelled,
+  }) async {
     final directory = Directory(p.join(_originals(key).path, '$slot'));
     await directory.create(recursive: true);
     final proof = File(p.join(directory.path, 'download.proof'));
@@ -223,6 +381,10 @@ class DesktopImageRuns {
       await cached.delete();
     }
     if (await proof.exists()) await proof.delete();
+    final gate = waitForCapacity;
+    if (gate != null && !await gate(cancelled ?? () => false)) {
+      throw const LocalCapacityPaused();
+    }
     final download = await reader.saveOriginal(
       feed,
       record,
@@ -395,6 +557,25 @@ class DesktopImageRuns {
   }
 
   Future<void> requeueConflictingRuns(Set<String> keys) async {
+    // A conflict invalidates the cached source proof as well as its variants.
+    // Clear before marking Pending so interrupted recovery is safe to repeat.
+    for (final key in keys) {
+      if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) {
+        throw const FormatException('Invalid local listing key.');
+      }
+      final originals = _originals(key);
+      if (await originals.exists()) {
+        final root = await Directory(database.workspace.originalsRootDir)
+            .resolveSymbolicLinks();
+        final target = await originals.resolveSymbolicLinks();
+        if (!p.isWithin(root, target)) {
+          throw const FileSystemException(
+            'Originals are outside their local media folder.',
+          );
+        }
+        await originals.delete(recursive: true);
+      }
+    }
     await database.transaction((txn) async {
       for (final key in keys) {
         await txn.update(
@@ -605,9 +786,11 @@ class DesktopImageRuns {
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
     void Function()? onImageProcessed,
+    bool automaticRetry = false,
   }) async {
     final db = await database.database;
     final key = keyFor(feed, record);
+    if (!automaticRetry) await clearProcessingRetry(key);
     final rows = await db.query(
       'desktop_image_runs',
       where: 'key = ?',
@@ -681,13 +864,27 @@ class DesktopImageRuns {
             await _matchesCheckpoint(existing)) {
           continue;
         }
+        final gate = waitForCapacity;
+        if (gate != null && !await gate(paused)) {
+          await save('Paused');
+          return;
+        }
         outputs.remove('$slot');
         final destination = Directory(
           p.join(database.workspace.processedRootDir, 'desktop', key, '$slot'),
         );
         await destination.create(recursive: true);
-        final original = await _original(reader, feed, record, key, slot);
+        final original = await _original(
+          reader,
+          feed,
+          record,
+          key,
+          slot,
+          cancelled: paused,
+        );
         try {
+          final encodingTime = Stopwatch()..start();
+          final originalBytes = await original.length();
           final image = await processor.processFile(
             inputPath: original.path,
             outputDir: destination.path,
@@ -708,6 +905,8 @@ class DesktopImageRuns {
                 'width': variant.width,
                 'height': variant.height,
                 'bytes': variant.bytes,
+                'originalBytes': originalBytes,
+                'processingMs': encodingTime.elapsedMilliseconds,
                 'sha256': variant.sha256,
                 if (source != null)
                   'source': {
@@ -725,9 +924,36 @@ class DesktopImageRuns {
         onImageProcessed?.call();
       }
       await save('Processed locally');
+      await clearProcessingRetry(key);
+    } on LocalCapacityPaused {
+      await save('Paused');
     } on ProductionMediaException catch (error) {
       await save('Retry needed', error.message);
+      await scheduleProcessingRetry(
+        (feed: feed, record: record),
+        error.message,
+        retryable: error.retryable && !error.needsSignIn,
+        retryAfter: error.retryAfter,
+      );
       if (error.needsSignIn) rethrow;
+    } on SocketException {
+      await save('Retry needed', 'The image download connection was lost.');
+      await scheduleProcessingRetry((
+        feed: feed,
+        record: record,
+      ), 'Download connection lost.');
+    } on HttpException {
+      await save('Retry needed', 'The image download was interrupted.');
+      await scheduleProcessingRetry((
+        feed: feed,
+        record: record,
+      ), 'Download interrupted.');
+    } on TimeoutException {
+      await save('Retry needed', 'The image download timed out.');
+      await scheduleProcessingRetry((
+        feed: feed,
+        record: record,
+      ), 'Download timed out.');
     } catch (_) {
       await save(
         'Retry needed',
@@ -754,4 +980,8 @@ class DesktopImageRuns {
     }
     return true;
   }
+}
+
+class LocalCapacityPaused implements Exception {
+  const LocalCapacityPaused();
 }

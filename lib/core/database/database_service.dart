@@ -44,7 +44,7 @@ class DatabaseService {
     _db = await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 7,
+        version: 8,
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
           if (!inMemory) {
@@ -59,6 +59,7 @@ class DatabaseService {
             await _createDesktopBatches(txn);
             await _createDesktopSyncEvents(txn);
             await _createDesktopCommitReceipts(txn);
+            await _createPipelineRecovery(txn);
           });
         },
         onUpgrade: (db, oldVersion, newVersion) async {
@@ -68,6 +69,7 @@ class DatabaseService {
           if (oldVersion < 5) await _addDesktopListingColumns(db);
           if (oldVersion < 6) await _createDesktopSyncEvents(db);
           if (oldVersion < 7) await _createDesktopCommitReceipts(db);
+          if (oldVersion < 8) await _createPipelineRecovery(db);
         },
       ),
     );
@@ -172,6 +174,22 @@ class DatabaseService {
   Future<T> transaction<T>(Future<T> Function(Transaction txn) action) async {
     final db = await database;
     return db.transaction(action);
+  }
+
+  Future<void> _createPipelineRecovery(DatabaseExecutor db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS desktop_processing_retries (
+      key TEXT PRIMARY KEY, origin TEXT NOT NULL, candidate TEXT NOT NULL,
+      attempts INTEGER NOT NULL, next_attempt_at TEXT, error TEXT NOT NULL
+    )''');
+    await db.execute(
+      '''CREATE INDEX IF NOT EXISTS desktop_processing_retries_due
+      ON desktop_processing_retries(origin, next_attempt_at)''',
+    );
+    await db.execute('''CREATE TABLE IF NOT EXISTS desktop_upload_batches (
+      digest TEXT PRIMARY KEY, origin TEXT NOT NULL, images INTEGER NOT NULL,
+      bytes INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 1,
+      state TEXT NOT NULL, updated_at TEXT NOT NULL, duration_ms INTEGER
+    )''');
   }
 
   Future<void> close() async {

@@ -126,10 +126,17 @@ class MediaTotals {
 typedef MediaSourceDetails = ({String title, List<String> sourcePaths});
 
 class ProductionMediaException implements Exception {
-  const ProductionMediaException(this.message, {this.needsSignIn = false});
+  const ProductionMediaException(
+    this.message, {
+    this.needsSignIn = false,
+    this.retryable = false,
+    this.retryAfter,
+  });
 
   final String message;
   final bool needsSignIn;
+  final bool retryable;
+  final Duration? retryAfter;
 }
 
 class ArchiveListingConflict extends ProductionMediaException {
@@ -140,7 +147,9 @@ class ArchiveListingConflict extends ProductionMediaException {
 }
 
 class ProductionMediaReader {
-  ProductionMediaReader() : _client = HttpClient() {
+  ProductionMediaReader({HttpClient? client, MediaSessionStorage? storage})
+    : _client = client ?? HttpClient(),
+      _storage = storage ?? const MediaSessionStorage() {
     _client.connectionTimeout = const Duration(seconds: 8);
   }
 
@@ -148,7 +157,7 @@ class ProductionMediaReader {
   String? _token;
   bool canPublishArchive = false;
   bool supportsImageProofs = false;
-  final _storage = const MediaSessionStorage();
+  final MediaSessionStorage _storage;
   String get _storageKey => 'findmy-media-session:$origin';
   static const productionOrigin = 'https://www.findmy.co.za';
   static const origin = String.fromEnvironment(
@@ -199,7 +208,6 @@ class ProductionMediaReader {
     _token = token;
     try {
       await _storage.write(key: _storageKey, value: token);
-      await refreshCapabilities();
     } catch (_) {
       try {
         await _request('$_prefix/session', method: 'DELETE');
@@ -210,6 +218,8 @@ class ProductionMediaReader {
         'Could not save the session securely.',
       );
     }
+    // A transient capability outage must not revoke a securely saved session.
+    await refreshCapabilities();
   }
 
   Future<bool> resume() async {
@@ -360,13 +370,15 @@ class ProductionMediaReader {
     await _paceOriginalRequest(binary: true);
     String? proof;
     String? listingId;
-    final bytes = await _responseBytes(
-      _originalPath(feed, record, slot),
-      binary: true,
-      onHeaders: (headers) {
-        proof = headers.value('x-findmy-image-proof');
-        listingId = headers.value('x-findmy-listing-id');
-      },
+    final bytes = await _readWithRetry(
+      () => _responseBytes(
+        _originalPath(feed, record, slot),
+        binary: true,
+        onHeaders: (headers) {
+          proof = headers.value('x-findmy-image-proof');
+          listingId = headers.value('x-findmy-listing-id');
+        },
+      ),
     );
     if (bytes.length < 12) {
       throw const FormatException('Image header is missing.');
@@ -389,17 +401,59 @@ class ProductionMediaReader {
     return image;
   }
 
+  static Duration? parseRetryAfter(String? value, {DateTime? now}) {
+    if (value == null) return null;
+    final seconds = int.tryParse(value);
+    if (seconds != null) return Duration(seconds: seconds < 0 ? 0 : seconds);
+    try {
+      final delay = HttpDate.parse(value).difference(now ?? DateTime.now());
+      return delay.isNegative ? Duration.zero : delay;
+    } on HttpException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<Uint8List> _readWithRetry(
+    Future<Uint8List> Function() operation, {
+    bool enabled = true,
+  }) async {
+    for (var attempt = 0; ; attempt++) {
+      Duration? serverDelay;
+      try {
+        return await operation();
+      } on ProductionMediaException catch (error) {
+        if (!enabled || !error.retryable || attempt >= 2) rethrow;
+        serverDelay = error.retryAfter;
+      } on IOException {
+        if (!enabled || attempt >= 2) rethrow;
+      } on TimeoutException {
+        if (!enabled || attempt >= 2) rethrow;
+      }
+      final delay = serverDelay ?? Duration(seconds: 5 * (attempt + 1));
+      // Leave long throttles to the caller rather than silently retrying early.
+      if (delay > const Duration(minutes: 2)) {
+        throw ProductionMediaException(
+          'The Media API asked to wait before retrying.',
+          retryable: true,
+          retryAfter: delay,
+        );
+      }
+      await Future<void>.delayed(delay);
+    }
+  }
+
   Future<Map> _request(
     String path, {
     Map<String, String>? login,
     String method = 'GET',
     Map<String, Object>? payload,
   }) async {
-    final bytes = await _responseBytes(
-      path,
-      login: login,
-      method: method,
-      payload: payload,
+    final bytes = await _readWithRetry(
+      () =>
+          _responseBytes(path, login: login, method: method, payload: payload),
+      enabled: login == null && method == 'GET',
     );
     if (method == 'DELETE' && bytes.isEmpty) return {};
     final json = jsonDecode(utf8.decode(bytes));
@@ -463,6 +517,7 @@ class ProductionMediaReader {
           request.abort();
           throw const ProductionMediaException(
             'Uploading the ZIP took too long.',
+            retryable: true,
           );
         } catch (_) {
           request.abort();
@@ -482,40 +537,59 @@ class ProductionMediaReader {
         request.abort();
         throw const ProductionMediaException(
           'The Media API took too long to reply.',
+          retryable: true,
         );
       },
     );
     if (method == 'DELETE' && response.statusCode == 204) return Uint8List(0);
     if (response.statusCode != 200) {
-      if (archive != null && response.statusCode == 409) {
-        final body = BytesBuilder(copy: false);
+      final retryAfter = parseRetryAfter(response.headers.value('retry-after'));
+      final body = BytesBuilder(copy: false);
+      Map errorData = const {};
+      try {
         await for (final chunk in response.timeout(
           const Duration(seconds: 5),
         )) {
           if (body.length + chunk.length > 64 * 1024) {
-            throw const ProductionMediaException(
-              'Production returned an invalid conflict response.',
-            );
+            request.abort();
+            break;
           }
           body.add(chunk);
         }
-        try {
-          final data = jsonDecode(utf8.decode(body.takeBytes()));
-          if (data is Map && data['conflictingMediaIds'] is List) {
-            final ids = (data['conflictingMediaIds'] as List)
-                .whereType<String>()
-                .toSet();
-            if (ids.isNotEmpty) throw ArchiveListingConflict(ids);
-          }
-        } on FormatException {
-          // Older gateways can return a non-JSON conflict response.
+        final decoded = jsonDecode(utf8.decode(body.takeBytes()));
+        if (decoded is Map) errorData = decoded;
+      } on FormatException {
+        // Gateways may return HTML; preserve the HTTP status in that case.
+      } on TimeoutException {
+        request.abort();
+      } on IOException {
+        request.abort();
+      }
+      if (archive != null && response.statusCode == 409) {
+        final ids = errorData['conflictingMediaIds'];
+        if (ids is List && ids.isNotEmpty && ids.every((id) => id is String)) {
+          throw ArchiveListingConflict(ids.cast<String>().toSet());
         }
-      } else {
-        await response.drain<void>().timeout(const Duration(seconds: 5));
+      }
+      if (response.statusCode == 503 &&
+          (errorData['code'] == 'MEDIA_DESKTOP_DISABLED' ||
+              errorData['code'] == 'MEDIA_PUBLISH_DISABLED')) {
+        throw const ProductionMediaException(
+          'Production media publication is disabled. Check the server configuration.',
+        );
       }
       if (response.statusCode == 401 && login == null) {
         _token = null;
         await _storage.delete(key: _storageKey);
+      }
+      if (response.statusCode == 408 ||
+          response.statusCode == 429 ||
+          response.statusCode >= 500) {
+        throw ProductionMediaException(
+          'The Media API is temporarily unavailable (HTTP ${response.statusCode}).',
+          retryable: true,
+          retryAfter: retryAfter,
+        );
       }
       throw switch (response.statusCode) {
         400 when login != null => const ProductionMediaException(
@@ -539,20 +613,11 @@ class ProductionMediaReader {
         413 => const ProductionMediaException(
           'The ZIP exceeds the server upload limit.',
         ),
-        502 when archive != null => const ProductionMediaException(
-          'Production could not confirm the ZIP. Your files are still local. Try Sync now again.',
-        ),
         409 => const ProductionMediaException(
           'The listing image changed or the slot is already filled in production.',
         ),
         422 when archive != null => const ProductionMediaException(
           'The media VPS rejected the ZIP. Check the local variants before retrying.',
-        ),
-        429 => const ProductionMediaException(
-          'Too many requests. Wait a minute and try again.',
-        ),
-        503 => const ProductionMediaException(
-          'Desktop access has not been configured on this server.',
         ),
         _ => const ProductionMediaException(
           'The Media API could not complete the request.',

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -28,13 +29,32 @@ import 'services/media_processing_engine.dart';
 import 'services/production_media_reader.dart';
 import 'services/desktop_image_runs.dart';
 import 'services/desktop_sync_pool.dart';
+import 'services/desktop_pipeline_service.dart';
 import 'services/neon_sync_service.dart';
 import 'services/worker_api_service.dart';
+import 'services/portable_self_test.dart';
 import 'theme.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/top_header.dart';
 
-void main() {
+Future<void> main(List<String> arguments) async {
+  if (arguments.contains('--self-test')) {
+    WidgetsFlutterBinding.ensureInitialized();
+    Map<String, Object> result;
+    try {
+      result = await runPortableSelfTest();
+    } catch (error) {
+      result = {'ok': false, 'error': error.toString(), 'apiContacted': false};
+    }
+    final output = arguments
+        .where((arg) => arg.startsWith('--self-test-output='))
+        .firstOrNull;
+    if (output != null) {
+      await File(output.substring('--self-test-output='.length))
+          .writeAsString(jsonEncode(result), flush: true);
+    }
+    exit(result['ok'] == true ? 0 : 1);
+  }
   runApp(const MediaServiceApp());
 }
 
@@ -66,6 +86,7 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
   late final DatabaseService _databaseService;
   late final DesktopImageRuns _desktopRuns;
   late final DesktopSyncPool _uploadPool;
+  late final DesktopPipelineService _pipeline;
   late final NeonSyncService _neonSync;
   late final SyncRepository _syncRepository;
   late final SyncService _syncService;
@@ -92,6 +113,12 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
     );
     _desktopRuns = DesktopImageRuns(_databaseService);
     _uploadPool = DesktopSyncPool(_desktopRuns);
+    _pipeline = DesktopPipelineService(
+      _desktopRuns,
+      _uploadPool,
+      config: _config,
+      enabled: !widget.useInMemoryDb,
+    );
     _neonSync = NeonSyncService();
     _syncRepository = SyncRepository(_databaseService);
     final apiService = LocalWorkerApiService(online: false);
@@ -178,6 +205,7 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
       });
 
       await _engine.updateHardware(detected.logicalProcessors);
+      _pipeline.config = _config;
       await _engine.updateConfig(_config);
       if (validation.wasAdjusted) {
         await _persistenceService.save(_config);
@@ -209,6 +237,7 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
         _deviceInfo?.logicalProcessors ?? Platform.numberOfProcessors;
     final validated = nextConfig.validate(maxThreads).config;
     setState(() => _config = validated);
+    _pipeline.config = validated;
     await _engine.updateConfig(validated);
     await _persistenceService.save(validated);
   }
@@ -217,6 +246,7 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
   void dispose() {
     _liveMetricsTimer?.cancel();
     _syncService.dispose();
+    _pipeline.dispose();
     _uploadPool.dispose();
     _neonSync.dispose();
     _engine.dispose();
@@ -242,6 +272,7 @@ class _MediaServiceAppState extends State<MediaServiceApp> {
         syncService: _syncService,
         desktopRuns: _desktopRuns,
         uploadPool: _uploadPool,
+        pipeline: _pipeline,
         neonSync: _neonSync,
         onConnectNeon: (url) async {
           final ok = await _neonSync.connect(url, _databaseService);
@@ -279,6 +310,8 @@ class MainShell extends StatefulWidget {
     required this.syncService,
     required this.desktopRuns,
     required this.uploadPool,
+    this.pipeline,
+    this.mediaReader,
     this.neonSync,
     this.onConnectNeon,
     this.onSyncNeon,
@@ -301,6 +334,8 @@ class MainShell extends StatefulWidget {
   final SyncService syncService;
   final DesktopImageRuns desktopRuns;
   final DesktopSyncPool uploadPool;
+  final DesktopPipelineService? pipeline;
+  final ProductionMediaReader? mediaReader;
   final NeonSyncService? neonSync;
   final Future<void> Function(String url)? onConnectNeon;
   final Future<void> Function()? onSyncNeon;
@@ -335,16 +370,13 @@ class _MainShellState extends State<MainShell> {
   MediaTotals? _mediaTotals;
 
   bool get _locked => widget.requireProductionSignIn && !_productionAuthorized;
-  bool get _needsCloudDb =>
-      _productionAuthorized &&
-      widget.neonSync != null &&
-      !widget.neonSync!.configured;
-  int get _visibleIndex => _locked ? 1 : (_needsCloudDb ? 8 : _selectedIndex);
+  int get _visibleIndex => _locked ? 1 : _selectedIndex;
 
   @override
   void initState() {
     super.initState();
     widget.uploadPool.addListener(_poolChanged);
+    widget.pipeline?.addListener(_pipelineChanged);
     unawaited(
       widget.desktopRuns.readLastRunner().then((stats) {
         if (mounted && _lastRunner == null && stats != null) {
@@ -358,8 +390,19 @@ class _MainShellState extends State<MainShell> {
   @override
   void dispose() {
     widget.uploadPool.removeListener(_poolChanged);
+    widget.pipeline?.removeListener(_pipelineChanged);
     widget.neonSync?.removeListener(_neonChanged);
     super.dispose();
+  }
+
+  bool _retryWasWorking = false;
+  void _pipelineChanged() {
+    if (!mounted) return;
+    if (_retryWasWorking && widget.pipeline?.retryWorking != true) {
+      unawaited(_mediaPageKey.currentState?.refreshLocalData());
+    }
+    _retryWasWorking = widget.pipeline?.retryWorking == true;
+    setState(() {});
   }
 
   DateTime? _lastNeonRefresh;
@@ -455,39 +498,16 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  void _showCloudDbRequiredToast() {
-    if (!mounted) return;
-    ShadToaster.of(context).show(
-      const ShadToast(
-        title: Text('Cloud DB required'),
-        description: Text('Add Cloud DB URL first to start the processing.'),
-      ),
-    );
-  }
-
-  bool _requireCloudDb() {
-    if (widget.neonSync == null || widget.neonSync!.configured) return true;
-    setState(() => _selectedIndex = 8);
-    _showCloudDbRequiredToast();
-    return false;
-  }
-
   void _authenticationChanged(bool authorized) {
     widget.uploadPool.publisher = authorized
         ? _mediaPageKey.currentState?.signedInReader
         : null;
+    widget.pipeline?.reader = widget.uploadPool.publisher;
     if (_productionAuthorized == authorized) return;
-    final needsCloudDb =
-        authorized && widget.neonSync != null && !widget.neonSync!.configured;
     setState(() {
       _productionAuthorized = authorized;
-      _selectedIndex = needsCloudDb ? 8 : 1;
+      _selectedIndex = 1;
     });
-    if (needsCloudDb) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _showCloudDbRequiredToast();
-      });
-    }
   }
 
   @override
@@ -504,7 +524,6 @@ class _MainShellState extends State<MainShell> {
                 final remaining = widget.uploadPool.pending;
                 return AppSidebar(
                   selectedIndex: _visibleIndex,
-                  settingsOnly: _needsCloudDb,
                   activeWorkers: _bucketRunning
                       ? _bucketItems.where((item) => item.isActive).length
                       : snapshot.activeWorkerCount,
@@ -544,8 +563,8 @@ class _MainShellState extends State<MainShell> {
                   valueListenable: widget.syncService.state,
                   builder: (context, syncState, _) {
                     final neon = widget.neonSync;
-                    final (dbLabel, dbColor) = neon == null
-                        ? (null, null)
+                    final (dbLabel, dbColor) = neon == null || !neon.configured
+                        ? ('DB: Local SQLite', const Color(0xFF94A3B8))
                         : neon.syncing
                         ? ('DB: Syncing…', FindMyTheme.amber)
                         : neon.connected
@@ -568,23 +587,20 @@ class _MainShellState extends State<MainShell> {
                       dbColor: dbColor,
                       isLoading: _mediaLoading,
                       isRefreshing: _refreshingAll,
-                      onRefresh: _mediaLoading || _needsCloudDb
-                          ? null
-                          : _refreshEverything,
+                      onRefresh: _mediaLoading ? null : _refreshEverything,
                       stopMode: _bucketActive > 0,
                       isStopping: _bucketStopping,
-                      showProcessingControls:
-                          _productionAuthorized && !_needsCloudDb,
+                      showProcessingControls: _productionAuthorized,
                       processingLabel: _bucketRunning
                           ? '${_bucketStopping ? 'Finishing' : 'Processing'} ($_bucketActive images)'
                           : null,
                       onStart:
                           _productionAuthorized &&
                               !_bucketRunning &&
+                              widget.pipeline?.retryWorking != true &&
                               !_mediaLoading &&
                               !_refreshingAll
                           ? () {
-                              if (!_requireCloudDb()) return;
                               _mediaPageKey.currentState?.startProcessing();
                             }
                           : null,
@@ -625,6 +641,8 @@ class _MainShellState extends State<MainShell> {
                                     syncState: syncState,
                                     mediaTotals: _mediaTotals,
                                     readyToSync: widget.uploadPool.pending,
+                                    pipeline: widget.pipeline,
+                                    uploadPool: widget.uploadPool,
                                     lastRunner: _lastRunner,
                                     logs: widget.uploadPool.logs,
                                     bucket: _bucketItems,
@@ -732,8 +750,12 @@ class _MainShellState extends State<MainShell> {
                         offstage: _visibleIndex != 1 && _visibleIndex != 3,
                         child: MediaPage(
                           key: _mediaPageKey,
+                          reader: widget.mediaReader,
                           runs: widget.desktopRuns,
+                          pipeline: widget.pipeline,
+                          uploadPool: widget.uploadPool,
                           onRunSettled: (run) async {
+                            unawaited(widget.pipeline?.refresh(force: true));
                             if (run.status == 'Processed locally') {
                               try {
                                 await widget.uploadPool.listingCompleted();

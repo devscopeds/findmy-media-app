@@ -29,6 +29,7 @@ import 'package:media_service_app/pages/settings_page.dart';
 import 'package:media_service_app/services/production_media_reader.dart';
 import 'package:media_service_app/services/desktop_image_runs.dart';
 import 'package:media_service_app/services/desktop_sync_pool.dart';
+import 'package:media_service_app/services/neon_sync_service.dart';
 import 'package:archive/archive.dart';
 import 'package:media_service_app/core/storage/storage_service.dart';
 import 'package:media_service_app/services/zip_service.dart';
@@ -323,6 +324,7 @@ class _BatchRuns extends DesktopImageRuns {
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
     void Function()? onImageProcessed,
+    bool automaticRetry = false,
   }) async {
     started.add(record.sourceId);
     if (saved.first.record.sourceId != record.sourceId || paused()) {
@@ -522,6 +524,75 @@ void main() {
       syncService.dispose();
     },
   );
+
+  testWidgets('fresh PCs can process with API sign-in and no cloud DB URL', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    final database = DatabaseService(
+      workspace: WorkspaceManager(),
+      inMemory: true,
+    );
+    final runs = DesktopImageRuns(database);
+    final pool = DesktopSyncPool(runs);
+    final neon = NeonSyncService();
+    final reader = _BatchReportFixture();
+    final repository = SyncRepository(database);
+    final sync = SyncService(
+      repository: repository,
+      queueService: SyncQueueService(repository),
+      apiService: LocalWorkerApiService(online: false),
+    );
+    final config = ProcessingConfig.defaults(2);
+    final engine = MediaProcessingEngine(
+      initialConfig: config,
+      logicalProcessors: 2,
+    );
+    addTearDown(() async {
+      pool.dispose();
+      neon.dispose();
+      reader.close();
+      sync.dispose();
+      await engine.dispose();
+      await database.close();
+    });
+    await tester.pumpWidget(
+      ShadApp(
+        home: MainShell(
+          requireProductionSignIn: true,
+          resumeMediaSession: true,
+          config: config,
+          deviceInfo: null,
+          isRefreshingHardware: false,
+          engine: engine,
+          syncService: sync,
+          desktopRuns: runs,
+          uploadPool: pool,
+          neonSync: neon,
+          mediaReader: reader,
+          workspacePath: '',
+          databasePath: '',
+          storageBreakdown: const {},
+          onRefreshStorage: () async {},
+          onRefreshHardware: () async {},
+          onRefreshMetrics: () async {},
+          onConfigChanged: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(neon.configured, isFalse);
+    expect(find.text('Media Processing'), findsOneWidget);
+    expect(find.text('Cloud DB required'), findsNothing);
+    final start = tester.widget<ShadButton>(
+      find.widgetWithText(ShadButton, 'Start'),
+    );
+    expect(start.enabled, isTrue);
+    expect(start.onPressed, isNotNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   test(
     'NativeImageProcessor encodes PNG via FFI libvips with SEO & SHA256',

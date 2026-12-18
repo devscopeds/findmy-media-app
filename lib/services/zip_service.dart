@@ -103,12 +103,17 @@ class ZipService {
         }
         final name = '$id/${variant.name}';
         entries[name] = {'bytes': bytes.length, 'sha256': digest};
-        archive.addFile(ArchiveFile(name, bytes.length, bytes));
+        archive.addFile(
+          ArchiveFile(name, bytes.length, bytes)..lastModTime = 315532800,
+        );
       }
     }
 
     final manifest = utf8.encode(jsonEncode({'version': 1, 'files': entries}));
-    archive.addFile(ArchiveFile('manifest.json', manifest.length, manifest));
+    archive.addFile(
+      ArchiveFile('manifest.json', manifest.length, manifest)
+        ..lastModTime = 315532800,
+    );
     final zip = ZipEncoder().encode(archive, level: 0);
     if (zip.length > maxArchiveBytes) {
       throw const FormatException(

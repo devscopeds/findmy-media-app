@@ -8,6 +8,9 @@ import '../models/service_state.dart';
 import '../services/production_media_reader.dart';
 import '../theme.dart';
 import 'bucket_page.dart';
+import '../services/desktop_pipeline_service.dart';
+import '../services/desktop_sync_pool.dart';
+import '../widgets/pipeline_status_panel.dart';
 
 class DashboardPage extends StatelessWidget {
   const DashboardPage({
@@ -22,6 +25,8 @@ class DashboardPage extends StatelessWidget {
     this.readyToSync = 0,
     this.lastRunner,
     this.logs = const [],
+    this.pipeline,
+    this.uploadPool,
   });
 
   final DeviceInfo? deviceInfo;
@@ -34,6 +39,8 @@ class DashboardPage extends StatelessWidget {
   final int readyToSync;
   final DesktopRunnerStats? lastRunner;
   final List<LogEntry> logs;
+  final DesktopPipelineService? pipeline;
+  final DesktopSyncPool? uploadPool;
 
   String _fmtInt(int n) {
     final s = n.toString();
@@ -53,6 +60,10 @@ class DashboardPage extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _buildKpiRow(context),
+          if (pipeline != null && uploadPool != null) ...[
+            const SizedBox(height: 16),
+            PipelineStatusPanel(pipeline: pipeline!, pool: uploadPool!),
+          ],
           const SizedBox(height: 16),
           _buildProcessingRow(context),
           const SizedBox(height: 16),
@@ -241,16 +252,22 @@ class DashboardPage extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 14),
-                const _HealthRow(
+                _HealthRow(
                   name: 'API',
-                  status: 'Healthy',
-                  metric: '62 ms',
+                  status: uploadPool?.publisher != null
+                      ? 'Signed in'
+                      : 'Unknown',
+                  metric: 'Publication status above',
+                  isHealthy: uploadPool?.publisher != null,
                 ),
                 const SizedBox(height: 10),
-                const _HealthRow(
+                _HealthRow(
                   name: 'Media Storage',
-                  status: 'Healthy',
-                  metric: '118 ms',
+                  status: pipeline?.lastConfirmedAt != null
+                      ? 'Confirmed'
+                      : 'Unverified',
+                  metric: 'Last successful receipt',
+                  isHealthy: pipeline?.lastConfirmedAt != null,
                 ),
                 const SizedBox(height: 10),
                 _HealthRow(

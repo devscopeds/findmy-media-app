@@ -12,6 +12,9 @@ import '../services/desktop_image_runs.dart';
 import '../models/processing_config.dart';
 import '../models/service_state.dart';
 import 'bucket_page.dart';
+import '../services/desktop_pipeline_service.dart';
+import '../services/desktop_sync_pool.dart';
+import '../widgets/pipeline_status_panel.dart';
 
 class MediaPage extends StatefulWidget {
   const MediaPage({
@@ -30,6 +33,8 @@ class MediaPage extends StatefulWidget {
     this.runs,
     this.config,
     this.reader,
+    this.pipeline,
+    this.uploadPool,
   });
 
   final bool requireSignIn;
@@ -46,6 +51,8 @@ class MediaPage extends StatefulWidget {
   final DesktopImageRuns? runs;
   final ProcessingConfig? config;
   final ProductionMediaReader? reader;
+  final DesktopPipelineService? pipeline;
+  final DesktopSyncPool? uploadPool;
 
   @override
   State<MediaPage> createState() => MediaPageState();
@@ -124,6 +131,8 @@ class MediaPageState extends State<MediaPage> {
   void stopProcessing() {
     if ((!_bucketRunning && _running == null) || _stopRequested) return;
     setState(() => _stopRequested = true);
+    widget.pipeline?.draining = true;
+    widget.pipeline?.setRecoveryPaused(true);
     widget.onBucketChanged?.call(true, _bucketSize, true);
   }
 
@@ -258,6 +267,9 @@ class MediaPageState extends State<MediaPage> {
       return;
     }
 
+    widget.pipeline?.foregroundRunning = true;
+    widget.pipeline?.draining = false;
+    widget.pipeline?.setRecoveryPaused(false);
     final selection = Set<(String, String)>.of(_selected);
     final admitted = _admittedKeys..clear();
     var cursor = 0;
@@ -518,6 +530,10 @@ class MediaPageState extends State<MediaPage> {
               processingTime.stop();
             }
             if (!mounted) return;
+            if (_runs[key]?.status == 'Paused') {
+              _pauseRequested = true;
+              break;
+            }
             if (_manualRun && _pauseRequested && !_stopRequested) break;
             bucket.removeAt(0);
             await runs.saveBatch(bucket);
@@ -536,7 +552,9 @@ class MediaPageState extends State<MediaPage> {
           rethrow;
         } finally {
           bucketFinished = true;
-          if (_pauseRequested && !_stopRequested) cancelPrefetch = true;
+          // The next bucket can use partial cached downloads; do not wait for
+          // the entire precache group when processing is already ready.
+          cancelPrefetch = true;
           wake();
           final error = await downloading;
           if (error != null && error.needsSignIn) throw error;
@@ -554,6 +572,8 @@ class MediaPageState extends State<MediaPage> {
     } finally {
       _stopRequested = true;
       await processingLock?.close();
+      widget.pipeline?.foregroundRunning = false;
+      unawaited(widget.pipeline?.refresh(force: true));
       if (mounted) {
         setState(() {
           _bucketRunning = false;
@@ -978,7 +998,7 @@ class MediaPageState extends State<MediaPage> {
                       icon: LucideIcons.download,
                       iconColor: const Color(0xFF22C55E),
                       value: '$_cachedQueueSize / $_bucketLimit',
-                      label: 'Queue',
+                      label: 'Precached',
                     ),
                     _KpiPill(
                       icon: LucideIcons.image,
@@ -999,6 +1019,15 @@ class MediaPageState extends State<MediaPage> {
                 style: TextStyle(color: theme.colorScheme.destructive),
               ),
             ),
+          if (!_history &&
+              widget.pipeline != null &&
+              widget.uploadPool != null) ...[
+            const SizedBox(height: 12),
+            PipelineStatusPanel(
+              pipeline: widget.pipeline!,
+              pool: widget.uploadPool!,
+            ),
+          ],
           const SizedBox(height: 14),
           Expanded(
             child: _history ? _buildProcessed() : _buildList(theme, _report),

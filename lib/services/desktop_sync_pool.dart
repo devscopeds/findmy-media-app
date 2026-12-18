@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:isolate';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -22,7 +23,20 @@ typedef SyncPoolItem = ({
 });
 
 class DesktopSyncPool extends ChangeNotifier {
-  DesktopSyncPool(this.runs);
+  DesktopSyncPool(
+    this.runs, {
+    this.flushDelay = const Duration(minutes: 2),
+    this.retryBaseDelay = const Duration(seconds: 30),
+    this.uploadInterval = const Duration(seconds: 13),
+  });
+
+  final Duration flushDelay;
+  final Duration retryBaseDelay;
+  final Duration uploadInterval;
+  final _retryRandom = math.Random();
+  Timer? _automaticTimer;
+  int _retryAttempt = 0;
+  DateTime? nextRetryAt;
 
   static const capacity = 500;
   final _uploadClock = Stopwatch()..start();
@@ -38,7 +52,61 @@ class DesktopSyncPool extends ChangeNotifier {
   int unverified = 0;
   bool syncing = false;
   bool reverting = false;
-  ProductionMediaReader? publisher;
+  ProductionMediaReader? _publisher;
+  ProductionMediaReader? get publisher => _publisher;
+  set publisher(ProductionMediaReader? value) {
+    if (identical(value, _publisher)) return;
+    _automaticTimer?.cancel();
+    _automaticTimer = null;
+    nextRetryAt = null;
+    _retryAttempt = 0;
+    _publisher = value;
+    syncFailed = false;
+    _scheduleAutomatic();
+  }
+
+  void _scheduleAutomatic() {
+    if (_disposed ||
+        syncing ||
+        reverting ||
+        syncFailed ||
+        publisher == null ||
+        pending == 0 ||
+        _automaticTimer != null) {
+      return;
+    }
+    _automaticTimer = Timer(
+      pending >= capacity ? Duration.zero : flushDelay,
+      () {
+        _automaticTimer = null;
+        unawaited(syncNow());
+      },
+    );
+  }
+
+  void _scheduleRetry(ProductionMediaReader reader, Duration? serverDelay) {
+    if (_disposed || publisher != reader) return;
+    final multiplier = 1 << _retryAttempt.clamp(0, 4);
+    _retryAttempt++;
+    var delay = retryBaseDelay * multiplier;
+    delay += Duration(
+      milliseconds: (_retryRandom.nextDouble() * delay.inMilliseconds * 0.2)
+          .round(),
+    );
+    if (delay > const Duration(minutes: 5)) delay = const Duration(minutes: 5);
+    if (serverDelay != null && serverDelay > delay) delay = serverDelay;
+    nextRetryAt = DateTime.now().add(delay);
+    _showSyncStatus(
+      'Sync will retry in ${delay.inSeconds}s. Images are saved locally.',
+    );
+    _automaticTimer?.cancel();
+    _automaticTimer = Timer(delay, () {
+      _automaticTimer = null;
+      nextRetryAt = null;
+      unawaited(syncNow());
+    });
+  }
+
   bool get canPublish => publisher?.canPublishArchive == true;
   int syncedImages = 0;
   bool _disposed = false;
@@ -49,6 +117,7 @@ class DesktopSyncPool extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _automaticTimer?.cancel();
     super.dispose();
   }
 
@@ -85,6 +154,7 @@ class DesktopSyncPool extends ChangeNotifier {
           jobId: row['reference'] as String,
         ),
     ];
+    _scheduleAutomatic();
     _changed();
   }
 
@@ -172,18 +242,27 @@ class DesktopSyncPool extends ChangeNotifier {
     if (_disposed) return;
     await _refreshCounts();
     _changed();
-    if (pending >= capacity && canPublish) {
+    if (pending >= capacity &&
+        canPublish &&
+        !syncFailed &&
+        nextRetryAt == null) {
+      _automaticTimer?.cancel();
+      _automaticTimer = null;
       if (syncing) {
         _autoRequested = true;
       } else {
         unawaited(syncNow(automatic: true));
       }
     }
+    _scheduleAutomatic();
   }
 
   Future<void> revertProcessing() async {
     if (syncing || reverting || _disposed) return;
     reverting = true;
+    _automaticTimer?.cancel();
+    _automaticTimer = null;
+    nextRetryAt = null;
     _changed();
     try {
       await runs.returnUnverifiedRuns(includeVerified: true);
@@ -208,7 +287,13 @@ class DesktopSyncPool extends ChangeNotifier {
     if (syncing || reverting || _disposed || reader == null) {
       return;
     }
+    _automaticTimer?.cancel();
+    _automaticTimer = null;
+    nextRetryAt = null;
     syncing = true;
+    Duration? retryDelay;
+    var shouldRetry = false;
+    RandomAccessFile? uploadLock;
     _autoRequested = false;
     syncFailed = false;
     syncedImages = 0;
@@ -216,6 +301,22 @@ class DesktopSyncPool extends ChangeNotifier {
     _showSyncStatus('Checking images ready to sync…');
     var reference = '';
     try {
+      if (!runs.database.inMemory) {
+        final file = File(
+          '${runs.database.workspace.dataDir}${Platform.pathSeparator}desktop-upload.lock',
+        );
+        await file.parent.create(recursive: true);
+        uploadLock = await file.open(mode: FileMode.append);
+        try {
+          await uploadLock.lock();
+        } on FileSystemException {
+          shouldRetry = true;
+          _showSyncStatus(
+            'Another app instance is uploading. Waiting to retry.',
+          );
+          return;
+        }
+      }
       if (!reader.canPublishArchive) {
         _showSyncStatus('Checking production sync availability…');
         await reader.refreshCapabilities();
@@ -286,9 +387,7 @@ class DesktopSyncPool extends ChangeNotifier {
         reference = zip.sha256Digest.substring(0, 16);
         final previousUpload = _lastUploadStarted;
         if (previousUpload != null) {
-          final wait =
-              const Duration(seconds: 13) -
-              (_uploadClock.elapsed - previousUpload);
+          final wait = uploadInterval - (_uploadClock.elapsed - previousUpload);
           if (wait > Duration.zero) {
             _showSyncStatus('ZIP ready. Waiting for the next upload window…');
             await Future<void>.delayed(wait);
@@ -296,6 +395,13 @@ class DesktopSyncPool extends ChangeNotifier {
         }
         if (_disposed || publisher != reader) return;
         _lastUploadStarted = _uploadClock.elapsed;
+        final uploadTime = Stopwatch()..start();
+        await runs.recordUploadBatch(
+          zip.sha256Digest,
+          images.length,
+          zip.sizeBytes,
+          state: 'uploading',
+        );
         _showSyncStatus('Uploading one ZIP for $syncTotal images…');
         final Set<String> committed;
         try {
@@ -315,6 +421,21 @@ class DesktopSyncPool extends ChangeNotifier {
               .toSet();
           if (keys.isEmpty) rethrow;
           await runs.requeueConflictingRuns(keys);
+          for (final key in keys) {
+            final image = images.firstWhere((image) => image.runKey == key);
+            await runs.scheduleProcessingRetry((
+              feed: MediaFeed.values.firstWhere(
+                (feed) => feed.route == image.source['vertical'],
+              ),
+              record: MediaReportRecord.fromJson({
+                'external_id': image.source['id'],
+                'provider': image.source['provider'],
+                'public_source_id': image.listingId,
+                'listing_slug': image.title.replaceAll(' ', '-'),
+                'image_total': 5,
+              }),
+            ), 'Production source changed. Downloading current originals.');
+          }
           await _refreshCounts();
           await record(
             LogLevel.warn,
@@ -341,7 +462,15 @@ class DesktopSyncPool extends ChangeNotifier {
           for (final entry in batches.entries)
             entry.key: entry.value.map((image) => image.mediaId).toList(),
         }, zip.sha256Digest);
+        await runs.recordUploadBatch(
+          zip.sha256Digest,
+          images.length,
+          zip.sizeBytes,
+          state: 'confirmed',
+          durationMs: uploadTime.elapsedMilliseconds,
+        );
         syncedImages = images.length;
+        _retryAttempt = 0;
         _activeBatchIds = const {};
         String? cleanupWarning;
         try {
@@ -363,7 +492,18 @@ class DesktopSyncPool extends ChangeNotifier {
         requireFullBatch = true;
       }
     } on ProductionMediaException catch (error) {
+      shouldRetry = error.retryable && !error.needsSignIn;
+      retryDelay = error.retryAfter;
       await _showFailure(error.message, reference);
+    } on SocketException {
+      shouldRetry = true;
+      await _showFailure('The network connection was lost.', reference);
+    } on HttpException {
+      shouldRetry = true;
+      await _showFailure('The upload connection was interrupted.', reference);
+    } on TimeoutException {
+      shouldRetry = true;
+      await _showFailure('The upload connection timed out.', reference);
     } on FormatException catch (error) {
       await _showFailure(error.message, reference);
     } on FileSystemException {
@@ -377,6 +517,7 @@ class DesktopSyncPool extends ChangeNotifier {
         reference,
       );
     } finally {
+      await uploadLock?.close();
       syncing = false;
       _activeBatchIds = const {};
       final startNext =
@@ -387,7 +528,13 @@ class DesktopSyncPool extends ChangeNotifier {
           publisher == reader;
       _autoRequested = false;
       _changed();
-      if (startNext) unawaited(syncNow(automatic: true));
+      if (shouldRetry) {
+        _scheduleRetry(reader, retryDelay);
+      } else if (startNext) {
+        unawaited(syncNow(automatic: true));
+      } else {
+        _scheduleAutomatic();
+      }
     }
   }
 

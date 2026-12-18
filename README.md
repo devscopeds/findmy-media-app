@@ -34,12 +34,12 @@ Use the row's Play button to transform that listing on this PC. Pause finishes
 the current image and saves progress before stopping. **Processed** reads this
 device's SQLite history and previews locally generated variants. Each image
 gets a stable media ID with the same compact format used by existing FindMy
-media. Desktop outputs remain local until publication is connected. Desktop startup does not process
-media. **Sync now** remains unavailable until publication and database
-finalization are connected. PostgreSQL stays behind the API.
+media. Opening the app does not start a new feed run. After sign-in, verified local
+outputs resume automatic publication through the API. PostgreSQL attachment
+finalization stays behind the API.
 
-**Start** admits up to 20 listings from the current queue or selected rows and
-prepares up to 20 more in the background. The Queue card counts listings with
+**Start** admits up to 20 images across listings from the current queue or selected rows and
+prepares up to 20 more images in the background. The Precached card counts images in listings with
 every pending original downloaded. **Stop** finishes the listings already admitted and
 stops adding work. The batch and completed image variants are checkpointed in
 SQLite. After an unexpected shutdown, reopen the app and click **Start** to
@@ -63,3 +63,69 @@ Open **Test** below **Device**, choose up to 1,000 images, and run the test.
 The Flutter encoder shows both output variants and per-image timing and writes
 a local manifest and ZIP. Open the test folder to find past outputs.
 **Clear all test data** clears those runs and preserves selected originals.
+
+## Automatic production sync and recovery
+
+Verified images upload at 500 images, or after two minutes for a smaller pool.
+Processing continues during sync. Sync now sends a smaller pool immediately.
+After sign-in or restart, the pool is reconstructed from SQLite and scheduled
+again. Unverified outputs require reprocessing before they can be published.
+
+Network failures, timeouts, HTTP 408/429 and server errors retain the local
+images and retry with exponential backoff starting around 30 seconds, capped at five minutes.
+A small random delay prevents multiple PCs retrying together.
+A longer server Retry-After takes precedence. Sign-out and app shutdown cancel
+scheduled uploads. Invalid manifests, rejected variants, and expired sessions
+stop for intervention rather than repeating the same invalid request. Safe API
+reads and original downloads retry transient failures up to two times.
+
+An upload is committed locally only after the API confirms the archive digest,
+all expected media IDs and databaseCommitted. Retries preserve media IDs; the
+platform recognizes already committed attachments, including a lost response
+after a successful server commit. Local variants are removed after the SQLite
+commit. Changed listings return to Pending and discard cached originals and
+proofs so the next processing attempt downloads the current source.
+
+Regression checks include 5- and 10-image ZIP pools with a simulated lost
+response, preserved files before acknowledgement, automatic retries, permanent
+failures, Retry-After, sign-out cancellation, and stale-proof invalidation.
+These isolated tests do not publish production listings. The API's existing
+media-desktop tests cover authentication, archive validation, conflict detection
+and rollback. Live gateway/storage availability and production latency require
+an end-to-end run against the deployed services.
+
+## Pipeline safeguards and portable PCs
+
+The foreground bucket and precache each hold at most 20 images. Prefetch stops
+at an image boundary when the current bucket is finished, so a slow entire
+precache group does not hold up the next bucket. Source downloads and encoding
+pause when the workspace drive has less than 2 GiB plus one original's reserve,
+or uncommitted outputs plus cached originals reach 1 GiB. Backlog admission
+resumes below 75% of that limit. Publication continues while admission is paused.
+
+Temporary processing failures are scheduled in SQLite with source descriptors,
+backoff and a maximum of five failed processing attempts. Paused recovery stays
+paused across restarts. Sign-in resumes previously scheduled recovery when it
+has not been paused; Start admits new feed work. Bad encodings and exhausted
+retries appear under Needs attention. Retry work uses the same local processing
+lock as the foreground bucket. No UI page owns the retry timer.
+
+Media and Dashboard show workspace free space, cached bytes, local backlog,
+oldest local output, production confirmation time, scheduled retries and failures.
+Encoding rate and size reduction use measured local output history; no fabricated
+API or storage latency figures are displayed. Archive digests remain stable when
+an unchanged batch is repackaged, and the local ZIP is removed after confirmation.
+
+Every PC uses its own user workspace and secure session; no computer ID, developer
+folder, PostgreSQL connection or Neon URL is required for processing/publication.
+Neon checkpoint sync remains optional. Ship the complete Windows release folder.
+`scripts/package-windows.ps1` includes the Microsoft x64 CRT redistributable DLLs,
+omits development manifests and runs offline diagnostics from the relocated
+package with developer tools removed from PATH. The `--self-test` option checks
+SQLite, native WebP encoding and drive free space without reading credentials or
+contacting production. Windows 10/11 x64 is the verified package target.
+
+macOS uses the same HTTPS API, per-user Application Support workspace and
+Keychain session storage. A separate Mac build still needs native-library,
+entitlement, signing/notarization and Intel/Apple Silicon validation on macOS.
+Windows DLLs and credentials must not be copied into a Mac build.

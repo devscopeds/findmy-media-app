@@ -133,7 +133,7 @@ class SettingsPage extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 pool?.canPublish == true
-                    ? 'Sync starts at 500 images while processing continues. Sync now sends a smaller batch.'
+                    ? 'Sync starts at 500 images or after 2 minutes for a smaller pool. Temporary failures retry automatically.'
                     : 'Sync now checks whether production accepts a single ZIP.',
                 style: theme.textTheme.muted,
               ),
@@ -678,7 +678,7 @@ class _NeonDbCardState extends State<_NeonDbCard> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Sync processed listings, receipts, and sync history across devices with Neon PostgreSQL.',
+                'Optional cloud checkpoint sync. Processing and production uploads work with local SQLite and API sign-in.',
                 style: theme.textTheme.muted,
               ),
               if (neon.maskedUrl != null) ...[
