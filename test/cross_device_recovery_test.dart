@@ -116,6 +116,9 @@ void main() {
         ),
       );
       await tester.pump();
+      expect(find.text('Original download timed out'), findsNothing);
+      await tester.tap(find.textContaining('Failed / retries (').first);
+      await tester.pumpAndSettle();
       expect(find.text('Original download timed out'), findsOneWidget);
       expect(
         find.textContaining('Source identifiers unavailable'),
@@ -147,6 +150,10 @@ void main() {
         ),
       );
       await tester.pump();
+      expect(find.text('Processing retry'), findsNothing);
+      await tester.tap(find.textContaining('Current bucket (').first);
+      await tester.pump();
+      expect(find.text('Original download timed out'), findsNothing);
       expect(find.text('Processing retry'), findsOneWidget);
       expect(find.text('Encoding source image 2'), findsOneWidget);
       expect(tester.takeException(), isNull);

@@ -36,6 +36,7 @@ class DesktopSyncPool extends ChangeNotifier {
   final _retryRandom = math.Random();
   Timer? _automaticTimer;
   int _retryAttempt = 0;
+  String? lastSyncError;
   DateTime? nextRetryAt;
 
   static const capacity = 500;
@@ -97,6 +98,7 @@ class DesktopSyncPool extends ChangeNotifier {
     _retryAttempt = 0;
     _publisher = value;
     syncFailed = false;
+    lastSyncError = null;
     _scheduleAutomatic();
   }
 
@@ -130,7 +132,7 @@ class DesktopSyncPool extends ChangeNotifier {
     if (serverDelay != null && serverDelay > delay) delay = serverDelay;
     nextRetryAt = DateTime.now().add(delay);
     _showSyncStatus(
-      'Sync will retry in ${delay.inSeconds}s. Images are saved locally.',
+      'Retrying the previous upload in ${delay.inSeconds}s. ${lastSyncError ?? 'The previous upload was interrupted.'} Images are saved locally.',
     );
     _automaticTimer?.cancel();
     _automaticTimer = Timer(delay, () {
@@ -508,6 +510,7 @@ class DesktopSyncPool extends ChangeNotifier {
         );
         syncedImages = images.length;
         _retryAttempt = 0;
+        lastSyncError = null;
         _activeBatchIds = const {};
         String? cleanupWarning;
         try {
@@ -587,6 +590,7 @@ class DesktopSyncPool extends ChangeNotifier {
 
   Future<void> _showFailure(String message, String reference) async {
     syncFailed = true;
+    lastSyncError = message;
     _showSyncStatus('Sync stopped. $message');
     try {
       await record(LogLevel.warn, syncStatus!, reference);

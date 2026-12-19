@@ -27,7 +27,7 @@ class BucketItem {
   final bool isRecovery;
 }
 
-class BucketPage extends StatelessWidget {
+class BucketPage extends StatefulWidget {
   const BucketPage({
     super.key,
     required this.items,
@@ -40,6 +40,28 @@ class BucketPage extends StatelessWidget {
   final bool isProcessing;
   final bool isStopping;
   final DesktopPipelineService? pipeline;
+
+  @override
+  State<BucketPage> createState() => _BucketPageState();
+}
+
+class _BucketPageState extends State<BucketPage> {
+  bool _showFailures = false;
+  List<BucketItem> get items => widget.items
+      .where(
+        (item) =>
+            item.isActive ||
+            !const [
+              'Retry needed',
+              'Waiting',
+              'Skipped images',
+              'Published elsewhere',
+              'No images',
+            ].contains(item.run?.status),
+      )
+      .toList();
+  bool get isStopping => widget.isStopping;
+  DesktopPipelineService? get pipeline => widget.pipeline;
 
   @override
   Widget build(BuildContext context) {
@@ -76,6 +98,18 @@ class BucketPage extends StatelessWidget {
             )
             .toList() ??
         <RecoveryEntry>[];
+    int remainingFor(RecoveryEntry entry) =>
+        ((entry.run.expected > 0
+                    ? entry.run.expected
+                    : entry.candidate?.record.bucketImageCount ?? 0) -
+                entry.run.completed)
+            .clamp(0, 5);
+    final scheduledImages = retries
+        .where((e) => e.nextAttemptAt != null)
+        .fold<int>(0, (n, e) => n + remainingFor(e));
+    final attentionImages = retries
+        .where((e) => e.nextAttemptAt == null)
+        .fold<int>(0, (n, e) => n + remainingFor(e));
 
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -105,10 +139,40 @@ class BucketPage extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 16),
-          if (pipeline case final service?) ...[
+          ShadTabs<String>(
+            scrollable: true,
+            value: _showFailures ? 'failed' : 'current',
+            onChanged: (tab) => setState(() => _showFailures = tab == 'failed'),
+            tabs: [
+              ShadTab(
+                value: 'current',
+                child: Text('Current bucket ($imageCount)'),
+              ),
+              ShadTab(
+                value: 'failed',
+                child: Text(
+                  'Failed / retries (${scheduledImages + attentionImages})',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (!_showFailures && pipeline?.blockedReason != null) ...[
+            Text(
+              pipeline!.blockedReason!,
+              style: TextStyle(color: colors.destructive),
+            ),
+            ShadButton.ghost(
+              onPressed: () => pipeline!.refresh(force: true),
+              child: const Text('Recheck storage'),
+            ),
+          ],
+          if (!_showFailures && pipeline?.diagnosticsWarning != null)
+            Text(pipeline!.diagnosticsWarning!, style: theme.textTheme.muted),
+          if (pipeline case final service? when _showFailures) ...[
             Text(service.recoveryStatus, style: theme.textTheme.small),
             Text(
-              '${service.scheduledImages} images queued for retry · ${service.attentionImages} images need attention',
+              '$scheduledImages images queued for retry · $attentionImages images need attention',
               style: theme.textTheme.muted,
             ),
             if (service.unknownImageSources > 0)
@@ -147,7 +211,7 @@ class BucketPage extends StatelessWidget {
             const SizedBox(height: 12),
           ],
           Expanded(
-            child: items.isEmpty && retries.isEmpty
+            child: (_showFailures ? retries.isEmpty : items.isEmpty)
                 ? Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 420),
@@ -163,12 +227,16 @@ class BucketPage extends StatelessWidget {
                             ),
                             const SizedBox(height: 12),
                             Text(
-                              'No items in bucket',
+                              _showFailures
+                                  ? 'No failed images or retries'
+                                  : 'No items in bucket',
                               style: theme.textTheme.large,
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              'Start processing from Media to watch live image encoding progress here.',
+                              _showFailures
+                                  ? 'Failed and skipped images will appear here. Current work is in the Current bucket tab.'
+                                  : 'Start processing from Media to watch live image encoding progress here.',
                               textAlign: TextAlign.center,
                               style: theme.textTheme.muted,
                             ),
@@ -178,13 +246,13 @@ class BucketPage extends StatelessWidget {
                     ),
                   )
                 : ListView.separated(
-                    itemCount: items.length + retries.length,
+                    itemCount: _showFailures ? retries.length : items.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 14),
                     itemBuilder: (context, index) {
-                      if (index < items.length) {
+                      if (!_showFailures) {
                         return _BucketItemCard(item: items[index]);
                       }
-                      final entry = retries[index - items.length];
+                      final entry = retries[index];
                       final next = entry.nextAttemptAt?.toLocal();
                       final remaining =
                           ((entry.run.expected > 0

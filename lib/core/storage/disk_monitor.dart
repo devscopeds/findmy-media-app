@@ -58,13 +58,29 @@ class DiskMonitor {
     final dir = Directory(dirPath);
     if (!dir.existsSync()) return 0;
     var total = 0;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is File) {
-        total += await entity.length();
+    try {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) {
+          try {
+            total += await entity.length();
+          } on FileSystemException catch (error) {
+            // Downloads and upload cleanup remove files during this live scan.
+            if (!_wasRemoved(error)) rethrow;
+          }
+        }
       }
+    } on FileSystemException catch (error) {
+      if (!_wasRemoved(error)) rethrow;
     }
     return total;
   }
+
+  static bool _wasRemoved(FileSystemException error) =>
+      error.osError?.errorCode == 2 ||
+      (Platform.isWindows && error.osError?.errorCode == 3);
 
   Future<Map<String, int>> workspaceBreakdown() async {
     return {

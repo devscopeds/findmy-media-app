@@ -11,8 +11,89 @@ import 'package:media_service_app/services/desktop_pipeline_service.dart';
 import 'package:media_service_app/services/desktop_sync_pool.dart';
 import 'package:media_service_app/services/production_media_reader.dart';
 import 'package:media_service_app/core/database/repositories/settings_repository.dart';
+import 'package:media_service_app/models/recovery_entry.dart';
+
+class _FlakyDetailsRuns extends DesktopImageRuns {
+  _FlakyDetailsRuns(super.database);
+  bool failDetails = true;
+  @override
+  Future<List<RecoveryEntry>> recoveryEntries() async {
+    if (failDetails) throw const FormatException('Legacy recovery record');
+    return super.recoveryEntries();
+  }
+}
 
 void main() {
+  test('optional recovery diagnostics do not pause processing and clear after recovery', () async {
+    final root = await Directory.systemTemp.createTemp('pipeline-details-');
+    final db = DatabaseService(
+      workspace: WorkspaceManager(customRootPath: root.path),
+      inMemory: true,
+    );
+    final runs = _FlakyDetailsRuns(db);
+    final pool = DesktopSyncPool(runs);
+    final pipeline = DesktopPipelineService(
+      runs,
+      pool,
+      config: ProcessingConfig.defaults(2),
+      sampleFreeBytes: () async => 10000000000,
+    );
+    addTearDown(() async {
+      pipeline.dispose();
+      pool.dispose();
+      await db.close();
+      await root.delete(recursive: true);
+    });
+    await pipeline.refresh(force: true);
+    expect(pipeline.blockedReason, isNull);
+    expect(pipeline.diagnosticsWarning, contains('pipeline details'));
+    expect(pipeline.freeBytes, 10000000000);
+    runs.failDetails = false;
+    await pipeline.refresh(force: true);
+    expect(pipeline.diagnosticsWarning, isNull);
+    expect(pipeline.blockedReason, isNull);
+  });
+
+  test('real storage probe failure blocks admission and successful recheck clears its error', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'pipeline-probe-recovery-',
+    );
+    final db = DatabaseService(
+      workspace: WorkspaceManager(customRootPath: root.path),
+      inMemory: true,
+    );
+    final runs = DesktopImageRuns(db);
+    final pool = DesktopSyncPool(runs);
+    var failProbe = true;
+    final pipeline = DesktopPipelineService(
+      runs,
+      pool,
+      config: ProcessingConfig.defaults(1),
+      sampleFreeBytes: () async {
+        if (failProbe) {
+          throw const FileSystemException(
+            'Permission denied',
+            'workspace',
+            OSError('Access denied', 13),
+          );
+        }
+        return 10000000000;
+      },
+    );
+    addTearDown(() async {
+      pipeline.dispose();
+      pool.dispose();
+      await db.close();
+      await root.delete(recursive: true);
+    });
+    await pipeline.refresh(force: true);
+    expect(pipeline.blockedReason, contains('OS error 13'));
+    expect(pipeline.lastIssue, pipeline.blockedReason);
+    failProbe = false;
+    await pipeline.refresh(force: true);
+    expect(pipeline.blockedReason, isNull);
+    expect(pipeline.lastIssue, isNull);
+  });
   test('recovery pause is saved and restored before background work', () async {
     final root = await Directory.systemTemp.createTemp('pipeline-pause-');
     final db = DatabaseService(
@@ -30,6 +111,8 @@ void main() {
     DesktopPipelineService? restored;
     addTearDown(() async {
       restored?.dispose();
+      await restored?.settled;
+      await first.settled;
       pool.dispose();
       reader.close();
       await db.close();
@@ -43,6 +126,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     first.dispose();
+    await first.settled;
     await db.close();
     restored = DesktopPipelineService(
       runs,

@@ -1,6 +1,9 @@
 import 'dart:io';
 import 'dart:typed_data';
+
 import 'package:path/path.dart' as p;
+
+import '../../models/media_limits.dart';
 
 class ValidatedImageInput {
   const ValidatedImageInput({
@@ -19,9 +22,9 @@ class ValidatedImageInput {
   final bool requiresExtendedFormat;
 }
 
-/// Validates input image extensions, byte limits (25 MiB), and magic headers.
+/// Validates input image extensions, byte limits (30 MiB), and magic headers.
 class ImageValidator {
-  static const int maxInputBytes = 25 * 1024 * 1024;
+  static const int maxInputBytes = maximumOriginalImageBytes;
   static const int maxInputPixels = 40000000;
 
   static const Set<String> _standardExtensions = {
@@ -32,11 +35,7 @@ class ImageValidator {
     '.gif',
   };
 
-  static const Set<String> _extendedExtensions = {
-    '.tif',
-    '.tiff',
-    '.avif',
-  };
+  static const Set<String> _extendedExtensions = {'.tif', '.tiff', '.avif'};
 
   static Future<ValidatedImageInput> validateFile(String filePath) async {
     final ext = p.extension(filePath).toLowerCase();
@@ -58,7 +57,7 @@ class ImageValidator {
       throw const FormatException('Source image file is empty.');
     }
     if (length > maxInputBytes) {
-      throw const FormatException('Image exceeds the 25 MiB upload limit.');
+      throw const FormatException('Image exceeds the 30 MiB upload limit.');
     }
 
     final bytes = await file.readAsBytes();
@@ -79,11 +78,13 @@ class ImageValidator {
   static bool _matchesExtendedMagic(Uint8List bytes, String ext) {
     if (bytes.length < 12) return false;
     if (ext == '.tif' || ext == '.tiff') {
-      final le = bytes[0] == 0x49 &&
+      final le =
+          bytes[0] == 0x49 &&
           bytes[1] == 0x49 &&
           bytes[2] == 0x2A &&
           bytes[3] == 0x00;
-      final be = bytes[0] == 0x4D &&
+      final be =
+          bytes[0] == 0x4D &&
           bytes[1] == 0x4D &&
           bytes[2] == 0x00 &&
           bytes[3] == 0x2A;
@@ -91,7 +92,8 @@ class ImageValidator {
     }
     if (ext == '.avif') {
       // ISO BMFF 'ftyp' box at bytes 4..7 with 'avif' or 'avis' brand.
-      final isFtyp = bytes[4] == 0x66 &&
+      final isFtyp =
+          bytes[4] == 0x66 &&
           bytes[5] == 0x74 &&
           bytes[6] == 0x79 &&
           bytes[7] == 0x70;

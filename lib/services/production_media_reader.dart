@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 import 'media_session_storage.dart';
+import '../models/media_limits.dart';
 
 enum MediaFeed {
   property('Property', 'property'),
@@ -151,7 +152,7 @@ class ProductionMediaReader {
     final code = data['code'];
     final messages = <String, String>{
       'MEDIA_SOURCE_TOO_LARGE':
-          'The source image exceeds the 25 MiB download limit.',
+          'The source image exceeds the 30 MiB download limit.',
       'MEDIA_SOURCE_UNSUPPORTED':
           'The provider returned an unsupported image type.',
       'MEDIA_SOURCE_NOT_FOUND':
@@ -690,7 +691,8 @@ class ProductionMediaReader {
     onHeaders?.call(response.headers);
     final bytes = BytesBuilder(copy: false);
     await for (final chunk in response.timeout(const Duration(seconds: 10))) {
-      if (bytes.length + chunk.length > (binary ? 25 : 1) * 1024 * 1024) {
+      if (bytes.length + chunk.length >
+          (binary ? maximumOriginalImageBytes : 1024 * 1024)) {
         throw const ProductionMediaException(
           'The Media API returned too much data.',
         );

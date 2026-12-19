@@ -68,8 +68,8 @@ void main() {
               tooLarge
                   ? {
                       'code': 'MEDIA_SOURCE_TOO_LARGE',
-                      'sourceBytes': 30212096,
-                      'maxBytes': 26214400,
+                      'sourceBytes': 32505856,
+                      'maxBytes': 31457280,
                     }
                   : {'code': 'MEDIA_SOURCE_UNAVAILABLE'},
             ),
@@ -114,7 +114,7 @@ void main() {
         throwsA(
           isA<ProductionMediaException>()
               .having((e) => e.retryable, 'permanent', false)
-              .having((e) => e.message, 'reason', contains('28.8 MiB')),
+              .having((e) => e.message, 'reason', contains('31.0 MiB')),
         ),
       );
       expect(calls, 1);

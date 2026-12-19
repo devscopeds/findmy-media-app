@@ -171,6 +171,8 @@ class PipelineStatusPanel extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             Text(pipeline.recoveryStatus, style: theme.textTheme.muted),
+            if (pipeline.diagnosticsWarning != null)
+              Text(pipeline.diagnosticsWarning!, style: theme.textTheme.muted),
             if (pipeline.retryWorking && pipeline.activeRecovery != null) ...[
               Text(
                 'Listing ${pipeline.activeRecovery!.listingId}: ${pipeline.recoveryStage} · ${pipeline.activeRecovery!.completed}/${pipeline.activeRecovery!.expected} images',

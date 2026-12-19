@@ -125,6 +125,9 @@ void main() {
         f.pool.publisher = publisher;
         await f.pool.refresh();
         await _until(() => f.pool.nextRetryAt != null);
+        expect(f.pool.lastSyncError, contains('network connection was lost'));
+        expect(f.pool.syncStatus, contains('network connection was lost'));
+        expect(f.pool.syncStatus, contains('previous upload'));
         expect(await f.runs.countUploadImages(), count);
         expect(
           await File(f.db.workspace.uploadZipPath('sync-archive')).exists(),

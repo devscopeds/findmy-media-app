@@ -181,3 +181,18 @@ mode; raising CPU usage cannot speed up a server/network wait.
 Source failures now distinguish provider HTTP status, timeout, unsupported type
 and exact size-limit rejection. Existing queues that already used their one retry
 are stopped on upgrade; Retry now explicitly starts a new manual attempt budget.
+
+
+Bucket has two tabs: Current bucket displays only admitted/active processing,
+including an active recovery image; Failed / retries displays skipped, failed and
+scheduled recovery records and their actions. Counts are in source images.
+The capacity guard ignores files removed by normal concurrent cleanup and does
+not block processing for a failed optional history/metrics refresh. Actual free
+space or local queue inspection failures still pause admission and identify the
+check that failed. A successful recheck clears the old storage error.
+Upload retry messages retain the original failure reason and identify retries of
+an existing upload separately from the threshold for new automatic batches.
+
+Original image downloads and native input validation allow up to 30 MiB
+(31,457,280 bytes) per image. The API, desktop reader, local image test UI and
+capacity reserve use the same limit. Encoded banner/thumbnail limits are unchanged.

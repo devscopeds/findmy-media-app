@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../core/storage/disk_monitor.dart';
 import '../core/database/repositories/settings_repository.dart';
 import '../models/processing_config.dart';
+import '../models/media_limits.dart';
 import '../models/recovery_entry.dart';
 import '../models/service_state.dart';
 import 'desktop_image_runs.dart';
@@ -50,6 +51,13 @@ class DesktopPipelineService extends ChangeNotifier {
   Timer? _timer;
   bool _disposed = false;
   bool _ticking = false;
+  Completer<void>? _tickIdle;
+  Future<void> get settled async {
+    await _tickIdle?.future;
+    await _sampling;
+    await _controlWrite;
+  }
+
   Future<void>? _sampling;
   DateTime? _sampledAt;
   int? freeBytes;
@@ -119,6 +127,8 @@ class DesktopPipelineService extends ChangeNotifier {
   bool draining = false;
   String? blockedReason;
   String? lastIssue;
+  String? diagnosticsWarning;
+  String? _storageIssue;
   bool _controlLoaded = false;
   int _controlRevision = 0;
   Future<void> _controlWrite = Future<void>.value();
@@ -275,17 +285,47 @@ class DesktopPipelineService extends ChangeNotifier {
   }
 
   Future<void> _sample() async {
+    var stage = 'free space';
     try {
       final disk = DiskMonitor(runs.database.workspace);
       freeBytes = await (sampleFreeBytes?.call() ?? disk.availableBytes());
+      stage = 'local queue';
       final stats = await runs.pipelineStats();
       backlogBytes = stats.bytes;
+      oldestWaiting = stats.oldest;
+      stage = 'cached files';
       cachedBytes = await disk.directorySizeBytes(
         runs.database.workspace.originalsRootDir,
       );
-      oldestWaiting = stats.oldest;
-      attention = stats.attention;
-      scheduledRetries = stats.retrying;
+      // Leave room for the next maximum-size original and archive preparation.
+      final resumeBelow = (maximumBacklogBytes * 0.75).round();
+      final limit =
+          blockedReason == 'Waiting for uploads to release local storage'
+          ? resumeBelow
+          : maximumBacklogBytes;
+      blockedReason = freeBytes! < minimumFreeBytes + maximumOriginalImageBytes
+          ? 'Low free space on the workspace drive'
+          : backlogBytes + cachedBytes >= limit
+          ? 'Waiting for uploads to release local storage'
+          : null;
+      _sampledAt = DateTime.now();
+      if (lastIssue == _storageIssue) lastIssue = null;
+      _storageIssue = null;
+    } catch (error) {
+      if (stage == 'free space') freeBytes = null;
+      final detail = error is FileSystemException
+          ? 'Workspace files could not be inspected${error.osError == null ? '' : ' (OS error ${error.osError!.errorCode})'}'
+          : error.runtimeType.toString().contains('Database')
+          ? 'Local queue database could not be read'
+          : 'Local storage check failed (${error.runtimeType})';
+      blockedReason =
+          '$detail during $stage check. Processing will recheck automatically.';
+      lastIssue = blockedReason;
+      _storageIssue = blockedReason;
+      _changed();
+      return;
+    }
+    try {
       recovery = await runs.recoveryEntries();
       attention = recovery
           .where(
@@ -339,24 +379,15 @@ class DesktopPipelineService extends ChangeNotifier {
           ? (metrics['images'] as int) * 60000 / duration
           : null;
       final original = (metrics['original'] as num?)?.toDouble() ?? 0;
-      compressionPercent = original > 0
-          ? (1 - (metrics['output'] as num).toDouble() / original) * 100
+      final output = (metrics['output'] as num?)?.toDouble();
+      compressionPercent = original > 0 && output != null
+          ? (1 - output / original) * 100
           : null;
-      // Leave room for the next maximum-size original and archive preparation.
-      final resumeBelow = (maximumBacklogBytes * 0.75).round();
-      final limit =
-          blockedReason == 'Waiting for uploads to release local storage'
-          ? resumeBelow
-          : maximumBacklogBytes;
-      blockedReason = freeBytes! < minimumFreeBytes + 25 * 1024 * 1024
-          ? 'Low free space on the workspace drive'
-          : backlogBytes + cachedBytes >= limit
-          ? 'Waiting for uploads to release local storage'
-          : null;
-      _sampledAt = DateTime.now();
-    } catch (_) {
-      blockedReason = 'Cannot verify local storage; processing is paused';
-      lastIssue = blockedReason;
+      diagnosticsWarning = null;
+    } catch (error) {
+      // Historical metrics and recovery cards are not capacity checks.
+      diagnosticsWarning =
+          'Some pipeline details could not refresh (${error.runtimeType}). Processing can continue.';
     }
     _changed();
   }
@@ -376,6 +407,8 @@ class DesktopPipelineService extends ChangeNotifier {
   Future<void> tick() async {
     if (_disposed || _ticking || !enabled || _reader == null) return;
     _ticking = true;
+    final idle = Completer<void>();
+    _tickIdle = idle;
     RandomAccessFile? lock;
     try {
       if (!_controlLoaded) {
@@ -446,6 +479,7 @@ class DesktopPipelineService extends ChangeNotifier {
       await lock?.close();
       retryWorking = false;
       _ticking = false;
+      idle.complete();
       _changed();
       if (_wakeRequested && !_disposed && !retriesPaused) {
         _wakeRequested = false;

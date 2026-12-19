@@ -139,7 +139,7 @@ class TestPageState extends State<TestPage> {
         initialValue: const [],
         label: const Text('Source images'),
         description: const Text(
-          'JPEG, PNG, WebP, GIF, TIFF or AVIF · Up to 1,000 files · 25 MiB each',
+          'JPEG, PNG, WebP, GIF, TIFF or AVIF · Up to 1,000 files · 30 MiB each',
         ),
         validator: (files) => files == null || files.isEmpty
             ? 'Choose at least one image to run the test.'
