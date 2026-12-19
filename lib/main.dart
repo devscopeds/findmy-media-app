@@ -22,6 +22,7 @@ import 'pages/logs_page.dart';
 import 'pages/media_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/sync_history_page.dart';
+import 'pages/recovery_page.dart';
 import 'pages/test_page.dart';
 import 'services/config_persistence_service.dart';
 import 'services/device_info_service.dart';
@@ -396,10 +397,19 @@ class _MainShellState extends State<MainShell> {
   }
 
   bool _retryWasWorking = false;
+  DateTime? _lastProductionSnapshot;
   void _pipelineChanged() {
     if (!mounted) return;
+    final stamp = widget.pipeline?.productionUpdatedAt;
+    if (stamp != null && stamp != _lastProductionSnapshot) {
+      _lastProductionSnapshot = stamp;
+      unawaited(_mediaPageKey.currentState?.refreshProductionSnapshot());
+    }
     if (_retryWasWorking && widget.pipeline?.retryWorking != true) {
       unawaited(_mediaPageKey.currentState?.refreshLocalData());
+    }
+    if (widget.pipeline?.productionTotals != null) {
+      _mediaTotals = widget.pipeline!.productionTotals;
     }
     _retryWasWorking = widget.pipeline?.retryWorking == true;
     setState(() {});
@@ -435,6 +445,7 @@ class _MainShellState extends State<MainShell> {
       if (widget.uploadPool.syncedImages > 0) {
         final media = _mediaPageKey.currentState;
         if (media != null) unawaited(media.refreshProductionTotals());
+        unawaited(widget.pipeline?.refreshProductionTotals(force: true));
       }
       if (widget.onSyncNeon != null) {
         unawaited(
@@ -642,6 +653,8 @@ class _MainShellState extends State<MainShell> {
                                     mediaTotals: _mediaTotals,
                                     readyToSync: widget.uploadPool.pending,
                                     pipeline: widget.pipeline,
+                                    onOpenRecovery: () =>
+                                        setState(() => _selectedIndex = 9),
                                     uploadPool: widget.uploadPool,
                                     lastRunner: _lastRunner,
                                     logs: widget.uploadPool.logs,
@@ -649,6 +662,8 @@ class _MainShellState extends State<MainShell> {
                                     isProcessing: _bucketRunning,
                                     isStopping: _bucketStopping,
                                   ),
+                                  9 when widget.pipeline != null =>
+                                    RecoveryPage(pipeline: widget.pipeline!),
                                   2 => BucketPage(
                                     items: _bucketItems,
                                     isProcessing: _bucketRunning,
@@ -753,6 +768,8 @@ class _MainShellState extends State<MainShell> {
                           reader: widget.mediaReader,
                           runs: widget.desktopRuns,
                           pipeline: widget.pipeline,
+                          onOpenRecovery: () =>
+                              setState(() => _selectedIndex = 9),
                           uploadPool: widget.uploadPool,
                           onRunSettled: (run) async {
                             unawaited(widget.pipeline?.refresh(force: true));
@@ -779,6 +796,7 @@ class _MainShellState extends State<MainShell> {
                           requireSignIn: widget.requireProductionSignIn,
                           onTotalsChanged: (totals) {
                             if (mounted) setState(() => _mediaTotals = totals);
+                            widget.pipeline?.acceptProductionTotals(totals);
                           },
                           onLocalCompletedChanged: (count) {
                             if (mounted && _localCompleted != count) {

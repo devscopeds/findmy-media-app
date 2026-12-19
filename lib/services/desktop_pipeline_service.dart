@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import '../core/storage/disk_monitor.dart';
 import '../core/database/repositories/settings_repository.dart';
 import '../models/processing_config.dart';
+import '../models/recovery_entry.dart';
+import '../models/service_state.dart';
 import 'desktop_image_runs.dart';
 import 'desktop_sync_pool.dart';
 import 'production_media_reader.dart';
@@ -55,6 +57,20 @@ class DesktopPipelineService extends ChangeNotifier {
   int cachedBytes = 0;
   int attention = 0;
   int scheduledRetries = 0;
+  List<RecoveryEntry> recovery = const [];
+  DesktopImageRun? activeRecovery;
+  String recoveryStage = '';
+  String? lastRecoveryResult;
+  DateTime? lastRecoveryProgressAt;
+  bool queueingRecovery = false;
+  bool waitingForLock = false;
+  bool _wakeRequested = false;
+  MediaTotals? productionTotals;
+  DateTime? productionUpdatedAt;
+  DateTime? _totalsAttemptAt;
+  String? productionError;
+  Future<void>? _totalsRequest;
+  bool confirmationFromHistory = false;
   DateTime? oldestWaiting;
   DateTime? lastConfirmedAt;
   double? averageUploadSeconds;
@@ -72,6 +88,110 @@ class DesktopPipelineService extends ChangeNotifier {
   String get _pauseKey =>
       'desktop-recovery-paused:${ProductionMediaReader.origin}';
 
+  String get recoveryStatus {
+    if (_reader == null) return 'Sign in to recover local work';
+    if (queueingRecovery) return 'Preparing recovery jobs';
+    if (retryWorking) return recoveryStage;
+    if (retriesPaused) return 'Recovery paused on this device';
+    if (foregroundRunning) {
+      return 'Recovery waits for the current processing bucket';
+    }
+    if (blockedReason != null) return blockedReason!;
+    if (waitingForLock) {
+      return 'Waiting for another app instance to finish processing';
+    }
+    if (scheduledRetries == 0) {
+      return attention > 0
+          ? 'Nothing scheduled. Use Retry failed to retry items needing attention.'
+          : 'No local work to recover';
+    }
+    return 'Recovery enabled. Scheduled jobs run when their retry time is due.';
+  }
+
+  void acceptProductionTotals(MediaTotals? totals) {
+    productionTotals = totals;
+    productionUpdatedAt = totals == null ? null : DateTime.now();
+    productionError = null;
+    _changed();
+  }
+
+  Future<void> refreshProductionTotals({bool force = false}) async {
+    if (_totalsRequest case final active?) return active;
+    final reader = _reader;
+    if (_disposed || reader == null) return;
+    if (!force &&
+        _totalsAttemptAt != null &&
+        DateTime.now().difference(_totalsAttemptAt!) <
+            const Duration(seconds: 30)) {
+      return;
+    }
+    _totalsAttemptAt = DateTime.now();
+    final task = () async {
+      try {
+        final totals = await reader.totals();
+        if (!_disposed && _reader == reader) acceptProductionTotals(totals);
+      } on ProductionMediaException catch (error) {
+        if (_reader == reader) productionError = error.message;
+      } catch (_) {
+        if (_reader == reader) {
+          productionError =
+              'Production totals could not refresh. Showing the last snapshot.';
+        }
+      }
+      _changed();
+    }();
+    _totalsRequest = task;
+    try {
+      await task;
+    } finally {
+      _totalsRequest = null;
+    }
+  }
+
+  Future<int> retryFailed({String? key}) async {
+    if (queueingRecovery ||
+        retryWorking ||
+        foregroundRunning ||
+        _reader == null) {
+      return 0;
+    }
+    queueingRecovery = true;
+    _changed();
+    RandomAccessFile? lock;
+    var queued = 0;
+    try {
+      lock = await runs.tryLockProcessing();
+      if (lock == null) {
+        lastIssue =
+            'Another app instance is processing. Retry when it has finished.';
+        return 0;
+      }
+      final entries = await runs.recoveryEntries();
+      for (final entry in entries.where(
+        (e) =>
+            (key == null ? e.nextAttemptAt == null : e.run.key == key) &&
+            e.canRetry,
+      )) {
+        await runs.enqueueRecovery(entry);
+        queued++;
+      }
+      lastRecoveryResult = queued > 0
+          ? 'Queued $queued listing(s) for recovery on this device.'
+          : 'No identifiable failed listings could be queued. Open Recovery to see the reasons.';
+      lastIssue = null;
+      await pool.record(LogLevel.info, lastRecoveryResult!);
+      await refresh(force: true);
+    } catch (_) {
+      lastIssue = 'Could not save recovery jobs. Check the local workspace and try again.';
+    } finally {
+      await lock?.close();
+      queueingRecovery = false;
+      _changed();
+    }
+    if (queued > 0) setRecoveryPaused(false);
+    return queued;
+  }
+
   void setRecoveryPaused(bool paused) {
     _controlRevision++;
     retriesPaused = paused;
@@ -87,6 +207,7 @@ class DesktopPipelineService extends ChangeNotifier {
         });
     if (!paused) {
       draining = false;
+      if (_ticking) _wakeRequested = true;
       unawaited(tick());
     }
     _changed();
@@ -125,6 +246,16 @@ class DesktopPipelineService extends ChangeNotifier {
       oldestWaiting = stats.oldest;
       attention = stats.attention;
       scheduledRetries = stats.retrying;
+      recovery = await runs.recoveryEntries();
+      attention = recovery
+          .where(
+            (entry) =>
+                entry.nextAttemptAt == null &&
+                (entry.run.status != 'Processing' ||
+                    (!foregroundRunning && !retryWorking)),
+          )
+          .length;
+      scheduledRetries = recovery.where((e) => e.nextAttemptAt != null).length;
       final db = await runs.database.database;
       final receipt = (await db.rawQuery(
         '''SELECT MAX(updated_at) AS latest,
@@ -134,6 +265,21 @@ class DesktopPipelineService extends ChangeNotifier {
         [ProductionMediaReader.origin],
       )).single;
       lastConfirmedAt = DateTime.tryParse(receipt['latest'] as String? ?? '');
+      confirmationFromHistory = false;
+      if (lastConfirmedAt == null) {
+        final legacy = await db.query(
+          'desktop_sync_events',
+          columns: ['created_at'],
+          where: "origin=? AND event LIKE 'VPS publication verified%production attachments committed%'",
+          whereArgs: [ProductionMediaReader.origin],
+          orderBy: 'created_at DESC',
+          limit: 1,
+        );
+        lastConfirmedAt = DateTime.tryParse(
+          legacy.firstOrNull?['created_at'] as String? ?? '',
+        );
+        confirmationFromHistory = lastConfirmedAt != null;
+      }
       averageUploadSeconds = (receipt['duration'] as num?)?.toDouble();
       if (averageUploadSeconds != null) {
         averageUploadSeconds = averageUploadSeconds! / 1000;
@@ -168,7 +314,6 @@ class DesktopPipelineService extends ChangeNotifier {
           ? 'Waiting for uploads to release local storage'
           : null;
       _sampledAt = DateTime.now();
-      lastIssue = null;
     } catch (_) {
       blockedReason = 'Cannot verify local storage; processing is paused';
       lastIssue = blockedReason;
@@ -201,15 +346,26 @@ class DesktopPipelineService extends ChangeNotifier {
         _controlLoaded = true;
       }
       await refresh(force: true);
+      unawaited(refreshProductionTotals());
       if (retriesPaused || foregroundRunning || blockedReason != null) return;
       final due = await runs.dueProcessingRetries();
       if (due.isEmpty) return;
       lock = await runs.tryLockProcessing();
-      if (lock == null || foregroundRunning) return;
+      waitingForLock = lock == null;
+      if (lock == null || foregroundRunning || _reader == null) return;
       final reader = _reader!;
       retryWorking = true;
       _changed();
       final item = due.first;
+      activeRecovery = null;
+      lastIssue = null;
+      recoveryStage = 'Starting listing ${item.record.listingId}';
+      lastRecoveryProgressAt = DateTime.now();
+      await pool.record(
+        LogLevel.info,
+        'Recovery started for listing ${item.record.listingId}',
+        item.record.listingId,
+      );
       await runs.process(
         reader: reader,
         feed: item.feed,
@@ -217,7 +373,23 @@ class DesktopPipelineService extends ChangeNotifier {
         config: config,
         automaticRetry: true,
         paused: () => _disposed || retriesPaused || _reader != reader,
-        onChanged: (_) {},
+        onChanged: (run) {
+          activeRecovery = run;
+          lastRecoveryProgressAt = DateTime.now();
+          _changed();
+        },
+        onStage: (stage) {
+          recoveryStage = stage;
+          lastRecoveryProgressAt = DateTime.now();
+          _changed();
+        },
+      );
+      lastRecoveryResult =
+          'Listing ${item.record.listingId}: ${activeRecovery?.status ?? 'attempt finished'}';
+      await pool.record(
+        LogLevel.info,
+        lastRecoveryResult!,
+        item.record.listingId,
       );
       await pool.listingCompleted();
       await refresh(force: true);
@@ -232,6 +404,10 @@ class DesktopPipelineService extends ChangeNotifier {
       retryWorking = false;
       _ticking = false;
       _changed();
+      if (_wakeRequested && !_disposed && !retriesPaused) {
+        _wakeRequested = false;
+        unawaited(tick());
+      }
     }
   }
 

@@ -34,6 +34,7 @@ class MediaPage extends StatefulWidget {
     this.config,
     this.reader,
     this.pipeline,
+    this.onOpenRecovery,
     this.uploadPool,
   });
 
@@ -52,6 +53,7 @@ class MediaPage extends StatefulWidget {
   final ProcessingConfig? config;
   final ProductionMediaReader? reader;
   final DesktopPipelineService? pipeline;
+  final VoidCallback? onOpenRecovery;
   final DesktopSyncPool? uploadPool;
 
   @override
@@ -102,6 +104,25 @@ class MediaPageState extends State<MediaPage> {
   Future<void>? _totalsRefresh;
   bool _refreshListingsAfterBatch = false;
   String? _totalsError;
+  bool _productionSnapshotChanged = false;
+
+  Future<void> refreshProductionSnapshot() async {
+    if (!mounted ||
+        !_authenticated ||
+        _history ||
+        _bucketRunning ||
+        _busy ||
+        _loadingMore) {
+      return;
+    }
+    if (_selected.isNotEmpty ||
+        _page > 1 ||
+        (_scrollController.hasClients && _scrollController.offset > 80)) {
+      setState(() => _productionSnapshotChanged = true);
+      return;
+    }
+    await _load(forcePending: true);
+  }
 
   MediaFeed _feedFor(MediaReportRecord record) =>
       _recordFeeds['${record.provider}:${record.sourceId}'] ??
@@ -847,6 +868,7 @@ class MediaPageState extends State<MediaPage> {
       if (!mounted || (snapshotOnly && !_bucketRunning)) return;
       setState(() {
         _report = report;
+        _productionSnapshotChanged = false;
         if (snapshotOnly) return;
         if (!snapshotOnly && append) {
           _records.addAll(report.records);
@@ -1019,11 +1041,19 @@ class MediaPageState extends State<MediaPage> {
                 style: TextStyle(color: theme.colorScheme.destructive),
               ),
             ),
+          if (_productionSnapshotChanged)
+            ShadButton.ghost(
+              onPressed: () => _load(forcePending: true),
+              child: const Text(
+                'Production listings changed. Refresh this list.',
+              ),
+            ),
           if (!_history &&
               widget.pipeline != null &&
               widget.uploadPool != null) ...[
             const SizedBox(height: 12),
             PipelineStatusPanel(
+              onOpenRecovery: widget.onOpenRecovery,
               pipeline: widget.pipeline!,
               pool: widget.uploadPool!,
             ),

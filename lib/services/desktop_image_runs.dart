@@ -12,6 +12,7 @@ import '../core/storage/storage_service.dart';
 import '../models/media_service_id.dart';
 import '../models/processing_config.dart';
 import '../models/service_state.dart';
+import '../models/recovery_entry.dart';
 import 'image_processing/native_image_processor.dart';
 import 'image_processing/seo_naming.dart';
 import 'production_media_reader.dart';
@@ -90,6 +91,124 @@ class DesktopImageRuns {
   final DatabaseService database;
   Future<bool> Function(bool Function() cancelled)? waitForCapacity;
 
+  Future<List<RecoveryEntry>> recoveryEntries() async {
+    final rows = await (await database.database).rawQuery(
+      '''
+      SELECT r.*, q.candidate AS retry_candidate, q.attempts AS retry_attempts,
+        q.next_attempt_at AS retry_at, q.error AS retry_error
+      FROM desktop_image_runs r LEFT JOIN desktop_processing_retries q
+        ON q.key=r.key AND q.origin=r.origin
+      WHERE r.origin=? AND (r.status IN ('Retry needed','Waiting','Paused')
+        OR (r.status='Pending' AND (q.key IS NOT NULL OR r.outputs <> '{}'))
+        OR r.status='Processing')
+      ORDER BY CASE WHEN q.next_attempt_at IS NOT NULL THEN 0 ELSE 1 END,
+        q.next_attempt_at, r.updated_at DESC
+      LIMIT 500
+    ''',
+      [ProductionMediaReader.origin],
+    );
+    return [
+      for (final row in rows)
+        () {
+          final run = DesktopImageRun.fromRow(row);
+          DesktopBatchItem? candidate;
+          final saved = row['retry_candidate'] as String?;
+          if (saved != null) {
+            try {
+              final data = jsonDecode(saved) as Map;
+              final item = (
+                feed: MediaFeed.values.byName(data['feed'] as String),
+                record: MediaReportRecord.fromJson(data),
+              );
+              if (keyFor(item.feed, item.record) == run.key) candidate = item;
+            } catch (_) {
+              /* Legacy rows are reconstructed below when identifiable. */
+            }
+          }
+          if (candidate == null &&
+              run.sourceId.isNotEmpty &&
+              run.listingId.isNotEmpty) {
+            const providers = {
+              MediaFeed.property: ['prop data', 'entegral'],
+              MediaFeed.cars: ['cms', 'ix', 'auto slm'],
+              MediaFeed.events: ['quicket'],
+            };
+            for (final entry in providers.entries) {
+              for (final provider in entry.value) {
+                final record = MediaReportRecord.fromJson({
+                  'external_id': run.sourceId,
+                  'provider': provider,
+                  'public_source_id': run.listingId,
+                  'listing_slug': run.title.replaceAll(' ', '-'),
+                  'image_total': run.expected.clamp(1, 5),
+                });
+                if (keyFor(entry.key, record) == run.key) {
+                  candidate = (feed: entry.key, record: record);
+                }
+              }
+            }
+          }
+          return RecoveryEntry(
+            run: run,
+            candidate: candidate,
+            attempts: row['retry_attempts'] as int? ?? 0,
+            nextAttemptAt: DateTime.tryParse(row['retry_at'] as String? ?? ''),
+            reason:
+                row['retry_error'] as String? ??
+                run.error ??
+                'Processing was interrupted.',
+          );
+        }(),
+    ];
+  }
+
+  Future<void> enqueueRecovery(RecoveryEntry entry) async {
+    final item = entry.candidate;
+    if (item == null) {
+      throw StateError(
+        'Source identifiers are unavailable. Open this listing in Media.',
+      );
+    }
+    // Reuse only checkpoints whose files belong to this workspace, never another PC.
+    final expectedRoot = p.join(
+      database.workspace.processedRootDir,
+      'desktop',
+      entry.run.key,
+    );
+    final foreign = entry.run.outputs.values
+        .expand((v) => v)
+        .any(
+          (v) =>
+              v is! Map ||
+              v['path'] is! String ||
+              !p.isWithin(expectedRoot, v['path'] as String),
+        );
+    await database.transaction((txn) async {
+      final updated = await txn.update(
+        'desktop_image_runs',
+        {
+          'status': 'Retry needed',
+          'error': null,
+          if (foreign) 'outputs': '{}',
+          if (foreign) 'media_ids': '{}',
+        },
+        where: "origin=? AND key=? AND status IN ('Retry needed','Waiting','Paused','Pending','Processing')",
+        whereArgs: [ProductionMediaReader.origin, entry.run.key],
+      );
+      if (updated != 1) {
+        throw StateError('This listing no longer needs recovery.');
+      }
+      await txn.insert('desktop_processing_retries', {
+        'key': entry.run.key,
+        'origin': ProductionMediaReader.origin,
+        'candidate': jsonEncode(serializeItem(item)),
+        'attempts': 0,
+        'next_attempt_at': DateTime.now().toUtc().toIso8601String(),
+        'error': 'Queued by user',
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+  }
+
   static Map<String, Object> serializeItem(DesktopBatchItem item) => {
     'feed': item.feed.name,
     'external_id': item.record.sourceId,
@@ -140,7 +259,7 @@ class DesktopImageRuns {
       '''
       SELECT q.candidate FROM desktop_processing_retries q
       JOIN desktop_image_runs r ON r.key=q.key AND r.origin=q.origin
-      WHERE q.origin=? AND q.next_attempt_at <= ? AND r.status IN ('Retry needed','Paused','Pending')
+      WHERE q.origin=? AND q.next_attempt_at <= ? AND r.status IN ('Retry needed','Paused','Pending','Waiting','Processing')
       ORDER BY q.next_attempt_at LIMIT 20
     ''',
       [
@@ -786,6 +905,7 @@ class DesktopImageRuns {
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
     void Function()? onImageProcessed,
+    void Function(String stage)? onStage,
     bool automaticRetry = false,
   }) async {
     final db = await database.database;
@@ -836,16 +956,46 @@ class DesktopImageRuns {
     final processor = NativeImageProcessor();
     try {
       await save('Processing');
+      onStage?.call('Checking current originals in production');
       final slots = await reader.pendingSlots(feed, record);
       if (slots.isEmpty) {
         if (record.expected == 0) {
           expected = 0;
           await save('No images');
+          await clearProcessingRetry(key);
         } else {
+          final page = await reader.list(
+            feed,
+            MediaReportFilter.imported,
+            1,
+            record.sourceId,
+            'source',
+          );
+          final current = page.records
+              .where(
+                (r) =>
+                    r.sourceId == record.sourceId &&
+                    r.provider == record.provider,
+              )
+              .firstOrNull;
+          if (current != null &&
+              current.ready >= record.bucketImageCount &&
+              record.bucketImageCount > 0) {
+            outputs.clear();
+            mediaIds.clear();
+            await save('Published elsewhere');
+            await clearProcessingRetry(key);
+            onStage?.call('Already published in production by another device');
+            return;
+          }
           await save(
             'Waiting',
             'The feed has no downloadable pending originals.',
           );
+          await scheduleProcessingRetry((
+            feed: feed,
+            record: record,
+          ), 'The feed has no downloadable pending originals.');
         }
         return;
       }
@@ -874,6 +1024,7 @@ class DesktopImageRuns {
           p.join(database.workspace.processedRootDir, 'desktop', key, '$slot'),
         );
         await destination.create(recursive: true);
+        onStage?.call('Downloading image ${outputs.length + 1} of $expected');
         final original = await _original(
           reader,
           feed,
@@ -883,6 +1034,7 @@ class DesktopImageRuns {
           cancelled: paused,
         );
         try {
+          onStage?.call('Encoding image ${outputs.length + 1} of $expected');
           final encodingTime = Stopwatch()..start();
           final originalBytes = await original.length();
           final image = await processor.processFile(
@@ -959,6 +1111,10 @@ class DesktopImageRuns {
         'Retry needed',
         'The original could not be encoded. Retry this listing.',
       );
+      await scheduleProcessingRetry((
+        feed: feed,
+        record: record,
+      ), 'The original could not be encoded.');
     } finally {
       await processor.dispose();
     }

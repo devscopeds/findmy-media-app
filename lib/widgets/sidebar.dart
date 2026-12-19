@@ -58,6 +58,7 @@ class AppSidebar extends StatelessWidget {
     NavItemData(label: 'Test', icon: LucideIcons.flaskConical),
     NavItemData(label: 'Sync History', icon: LucideIcons.cloudUpload),
     NavItemData(label: 'Settings', icon: LucideIcons.settings),
+    NavItemData(label: 'Recovery', icon: LucideIcons.refreshCw),
   ];
 
   @override
@@ -119,7 +120,7 @@ class AppSidebar extends StatelessWidget {
               separatorBuilder: (_, _) => const SizedBox(height: 6),
               itemBuilder: (context, index) {
                 final item = items[index];
-                final enabled = !settingsOnly || index == items.length - 1;
+                final enabled = !settingsOnly || item.label == 'Settings';
                 final selected = index == selectedIndex;
                 return selected
                     ? ShadButton(

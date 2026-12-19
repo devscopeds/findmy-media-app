@@ -129,3 +129,29 @@ macOS uses the same HTTPS API, per-user Application Support workspace and
 Keychain session storage. A separate Mac build still needs native-library,
 entitlement, signing/notarization and Intel/Apple Silicon validation on macOS.
 Windows DLLs and credentials must not be copied into a Mac build.
+
+## Cross-device totals and visible recovery (1.1.0)
+
+Production totals are shared across all devices in the same environment. They
+refresh every 30 seconds while signed in, and show the snapshot time or a refresh
+error. Use Refresh totals for an immediate update. Processing queues, cached files,
+free space and failed jobs belong to the current device, so those values can differ
+between Windows and macOS. The pipeline footer shows the app version, OS and
+build revision; rebuild both platforms from the same commit when comparing them.
+
+Open Recovery from the sidebar or View recovery on the dashboard. Each listing
+shows its failure reason, attempt count and next retry time. Retry failed listings
+queues older interrupted jobs and resets their retry budget. Resume scheduled jobs
+only unpauses the existing queue. Live recovery shows the current listing,
+download/encoding stage, saved-image progress and last result. Sync History tracks
+publication; Logs records recovery starts and results. Jobs without enough source
+identifiers must be reopened from Media. Transient failures retry with backoff and
+stop after five failures, when the listing returns to needs attention.
+
+Neon shares completed publication history and committed-media receipts. Unfinished
+jobs and absolute filesystem paths stay on their originating device. An older
+cloud history row cannot replace local unfinished work. Recovery checks production
+before downloading; already-published listings finish as Published elsewhere.
+Older imported interrupted records remain visible for explicit recovery rather
+than being silently discarded. These changes do not change ZIP transport or its
+bounded temporary storage and cleanup rules.

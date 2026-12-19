@@ -324,6 +324,7 @@ class _BatchRuns extends DesktopImageRuns {
     required bool Function() paused,
     required void Function(DesktopImageRun) onChanged,
     void Function()? onImageProcessed,
+    void Function(String stage)? onStage,
     bool automaticRetry = false,
   }) async {
     started.add(record.sourceId);

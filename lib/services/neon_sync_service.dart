@@ -17,6 +17,34 @@ class NeonSyncService extends ChangeNotifier {
 
   static const _storageKey = 'findmy-neon-db-url';
 
+  /// Cloud history is shareable; unfinished work and filesystem checkpoints are not.
+  static bool shouldImportRun(
+    Map<String, Object?>? local,
+    Map<String, Object?> remote,
+  ) {
+    if (remote['status'] != 'Synced to production') return false;
+    if (local == null) return true;
+    if (local['status'] != 'Synced to production') return false;
+    return DateTime.parse(remote['updated_at'] as String)
+        .isAfter(DateTime.parse(local['updated_at'] as String));
+  }
+
+  static String sharedOutputs(String raw) {
+    final outputs = jsonDecode(raw) as Map;
+    return jsonEncode({
+      for (final entry in outputs.entries)
+        entry.key: [
+          for (final variant in entry.value as List)
+            {
+              ...variant as Map,
+              'path': '',
+              if (variant['source'] is Map)
+                'source': {...variant['source'] as Map}..remove('proof'),
+            },
+        ],
+    });
+  }
+
   final MediaSessionStorage _storage;
   Connection? _connection;
   String? _url;
@@ -309,13 +337,15 @@ class NeonSyncService extends ChangeNotifier {
       // 1. Push local runs -> Neon in one batch query
       if (snapshot.runs.isNotEmpty) {
         final runsJson = jsonEncode([
-          for (final row in snapshot.runs)
+          for (final row in snapshot.runs.where(
+            (r) => r['status'] == 'Synced to production',
+          ))
             {
               'key': row['key'] as String,
               'origin': row['origin'] as String,
               'title': row['title'] as String,
               'status': row['status'] as String,
-              'outputs': row['outputs'] as String,
+              'outputs': sharedOutputs(row['outputs'] as String),
               'media_ids': (row['media_ids'] as String?) ?? '{}',
               'listing_id': (row['listing_id'] as String?) ?? '',
               'source_id': (row['source_id'] as String?) ?? '',
@@ -464,21 +494,13 @@ class NeonSyncService extends ChangeNotifier {
           where: 'key = ? AND origin = ?',
           whereArgs: [key, origin],
         );
-        if (current.isNotEmpty) {
-          final local = current.single;
-          if ((local['status'] == 'Synced to production' &&
-                  cols['status'] != 'Synced to production') ||
-              !DateTime.parse(remoteUpdated)
-                  .isAfter(DateTime.parse(local['updated_at'] as String))) {
-            continue;
-          }
-        }
+        if (!shouldImportRun(current.firstOrNull, cols)) continue;
         await txn.insert('desktop_image_runs', {
           'key': key,
           'origin': cols['origin'] as String,
           'title': cols['title'] as String,
           'status': cols['status'] as String,
-          'outputs': cols['outputs'] as String,
+          'outputs': sharedOutputs(cols['outputs'] as String),
           'media_ids': cols['media_ids'] as String,
           'listing_id': cols['listing_id'] as String,
           'source_id': cols['source_id'] as String,

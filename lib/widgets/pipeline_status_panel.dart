@@ -1,17 +1,24 @@
 import 'package:flutter/widgets.dart';
+
+import 'dart:io';
+
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../services/desktop_pipeline_service.dart';
 import '../services/desktop_sync_pool.dart';
+import '../models/app_build.dart';
+import '../services/production_media_reader.dart';
 
 class PipelineStatusPanel extends StatelessWidget {
   const PipelineStatusPanel({
     super.key,
     required this.pipeline,
     required this.pool,
+    this.onOpenRecovery,
   });
   final DesktopPipelineService pipeline;
   final DesktopSyncPool pool;
+  final VoidCallback? onOpenRecovery;
 
   static String bytes(int? value) {
     if (value == null) return 'Checking…';
@@ -45,37 +52,64 @@ class PipelineStatusPanel extends StatelessWidget {
           ? pool.syncStatus ?? 'Needs attention'
           : pool.pending > 0
           ? 'Waiting for next batch'
-          : 'Up to date';
+          : pool.unverified > 0
+          ? '${pool.unverified} unverified local images'
+          : 'No uploads queued on this device';
       return ShadCard(
         padding: const EdgeInsets.all(12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(LucideIcons.activity, size: 16),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    issue ??
-                        (pipeline.retryWorking
-                            ? 'Recovering a listing'
-                            : 'Pipeline status'),
-                    style: theme.textTheme.small.copyWith(
-                      color: issue == null
-                          ? null
-                          : theme.colorScheme.destructive,
+                Row(
+                  children: [
+                    const Icon(LucideIcons.activity, size: 16),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        issue ??
+                            (pipeline.retryWorking
+                                ? 'Recovering a listing'
+                                : 'Pipeline status'),
+                        style: theme.textTheme.small.copyWith(
+                          color: issue == null
+                              ? null
+                              : theme.colorScheme.destructive,
+                        ),
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-                ShadButton.ghost(
-                  onPressed: () =>
-                      pipeline.setRecoveryPaused(!pipeline.retriesPaused),
-                  child: Text(
-                    pipeline.retriesPaused
-                        ? 'Resume recovery'
-                        : 'Pause recovery',
-                  ),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    if (onOpenRecovery != null)
+                      ShadButton.ghost(
+                        onPressed: onOpenRecovery,
+                        child: const Text('View recovery'),
+                      ),
+                    if (pipeline.attention > 0)
+                      ShadButton.ghost(
+                        enabled:
+                            !pipeline.retryWorking &&
+                            !pipeline.queueingRecovery &&
+                            !pipeline.foregroundRunning,
+                        onPressed: () => pipeline.retryFailed(),
+                        child: const Text('Retry failed'),
+                      ),
+                    ShadButton.ghost(
+                      onPressed: () =>
+                          pipeline.setRecoveryPaused(!pipeline.retriesPaused),
+                      child: Text(
+                        pipeline.retriesPaused
+                            ? 'Resume recovery'
+                            : 'Pause recovery',
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -112,7 +146,7 @@ class PipelineStatusPanel extends StatelessWidget {
                   runSpacing: 10,
                   children: [
                     metric(
-                      'Local storage',
+                      'Storage on this device',
                       '${bytes(pipeline.freeBytes)} free',
                       '${bytes(pipeline.cachedBytes)} precached originals',
                     ),
@@ -122,20 +156,39 @@ class PipelineStatusPanel extends StatelessWidget {
                       'Oldest local: ${age(pipeline.oldestWaiting)}',
                     ),
                     metric(
-                      'Production sync',
+                      'Uploads on this device',
                       sync,
-                      'Last confirmation: ${age(pipeline.lastConfirmedAt)}',
+                      '${pipeline.confirmationFromHistory ? 'History receipt' : 'Last local confirmation'}: ${age(pipeline.lastConfirmedAt)}',
                     ),
                     metric(
                       'Recovery',
                       '${pipeline.scheduledRetries} retrying · ${pipeline.attention} need attention',
-                      pipeline.processingImagesPerMinute == null
-                          ? 'Encoding metrics appear after processing'
-                          : 'Encoding ${pipeline.processingImagesPerMinute!.toStringAsFixed(1)}/min · ${pipeline.compressionPercent?.toStringAsFixed(0) ?? '—'}% smaller',
+                      pipeline.recoveryStatus,
                     ),
                   ],
                 );
               },
+            ),
+            const SizedBox(height: 8),
+            Text(pipeline.recoveryStatus, style: theme.textTheme.muted),
+            if (pipeline.retryWorking && pipeline.activeRecovery != null) ...[
+              Text(
+                'Listing ${pipeline.activeRecovery!.listingId}: ${pipeline.recoveryStage} · ${pipeline.activeRecovery!.completed}/${pipeline.activeRecovery!.expected} images',
+              ),
+              ShadProgress(
+                value: pipeline.activeRecovery!.expected > 0
+                    ? pipeline.activeRecovery!.completed /
+                          pipeline.activeRecovery!.expected
+                    : null,
+              ),
+            ],
+            Text(
+              '${Platform.isMacOS
+                  ? 'macOS'
+                  : Platform.isWindows
+                  ? 'Windows'
+                  : Platform.operatingSystem} · App $appVersion · $appRevision · ${ProductionMediaReader.environmentLabel}',
+              style: theme.textTheme.muted,
             ),
             if (pool.syncFailed && retryAt == null) ...[
               const SizedBox(height: 8),

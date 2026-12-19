@@ -26,6 +26,7 @@ class DashboardPage extends StatelessWidget {
     this.lastRunner,
     this.logs = const [],
     this.pipeline,
+    this.onOpenRecovery,
     this.uploadPool,
   });
 
@@ -40,6 +41,7 @@ class DashboardPage extends StatelessWidget {
   final DesktopRunnerStats? lastRunner;
   final List<LogEntry> logs;
   final DesktopPipelineService? pipeline;
+  final VoidCallback? onOpenRecovery;
   final DesktopSyncPool? uploadPool;
 
   String _fmtInt(int n) {
@@ -59,10 +61,39 @@ class DashboardPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (pipeline != null) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Production totals · all devices · ${ProductionMediaReader.environmentLabel}',
+                    style: ShadTheme.of(context).textTheme.small,
+                  ),
+                ),
+                ShadButton.ghost(
+                  onPressed: () =>
+                      pipeline!.refreshProductionTotals(force: true),
+                  child: const Text('Refresh totals'),
+                ),
+              ],
+            ),
+            Text(
+              pipeline!.productionError ??
+                  (pipeline!.productionUpdatedAt == null
+                      ? 'Waiting for production snapshot'
+                      : 'Updated ${pipeline!.productionUpdatedAt!.toLocal().toIso8601String().split('.').first.replaceFirst('T', ' ')} · refreshes every 30s'),
+              style: ShadTheme.of(context).textTheme.muted,
+            ),
+            const SizedBox(height: 8),
+          ],
           _buildKpiRow(context),
           if (pipeline != null && uploadPool != null) ...[
             const SizedBox(height: 16),
-            PipelineStatusPanel(pipeline: pipeline!, pool: uploadPool!),
+            PipelineStatusPanel(
+              pipeline: pipeline!,
+              pool: uploadPool!,
+              onOpenRecovery: onOpenRecovery,
+            ),
           ],
           const SizedBox(height: 16),
           _buildProcessingRow(context),
@@ -262,12 +293,12 @@ class DashboardPage extends StatelessWidget {
                 ),
                 const SizedBox(height: 10),
                 _HealthRow(
-                  name: 'Media Storage',
+                  name: 'Publication history',
                   status: pipeline?.lastConfirmedAt != null
-                      ? 'Confirmed'
-                      : 'Unverified',
+                      ? 'Recorded'
+                      : 'No receipt',
                   metric: 'Last successful receipt',
-                  isHealthy: pipeline?.lastConfirmedAt != null,
+                  isHealthy: pipeline?.lastConfirmedAt == null ? null : true,
                 ),
                 const SizedBox(height: 10),
                 _HealthRow(
@@ -445,19 +476,25 @@ class _HealthRow extends StatelessWidget {
   final String name;
   final String status;
   final String metric;
-  final bool isHealthy;
+  final bool? isHealthy;
 
   @override
   Widget build(BuildContext context) {
     final theme = ShadTheme.of(context);
-    final badgeColor = isHealthy
+    final badgeColor = isHealthy == null
+        ? theme.colorScheme.mutedForeground
+        : isHealthy!
         ? FindMyTheme.green
         : theme.colorScheme.destructive;
 
     return Row(
       children: [
         Icon(
-          isHealthy ? LucideIcons.circleCheck : LucideIcons.circleX,
+          isHealthy == null
+              ? LucideIcons.info
+              : isHealthy!
+              ? LucideIcons.circleCheck
+              : LucideIcons.circleX,
           size: 16,
           color: badgeColor,
         ),
