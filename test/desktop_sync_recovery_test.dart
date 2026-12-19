@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_service_app/core/database/repositories/settings_repository.dart';
 import 'package:media_service_app/core/database/database_service.dart';
 import 'package:media_service_app/core/storage/workspace_manager.dart';
 import 'package:media_service_app/services/desktop_image_runs.dart';
@@ -54,11 +55,7 @@ Future<void> _until(bool Function() condition) async {
 
 void main() {
   Future<({DesktopImageRuns runs, DesktopSyncPool pool, DatabaseService db})>
-  fixture(
-    int count, {
-    Duration flush = const Duration(milliseconds: 30),
-    bool persistent = false,
-  }) async {
+  fixture(int count, {bool persistent = false}) async {
     final root = await Directory.systemTemp.createTemp('sync-recovery-');
     final workspace = WorkspaceManager(customRootPath: root.path);
     final db = DatabaseService(workspace: workspace, inMemory: !persistent);
@@ -104,10 +101,10 @@ void main() {
     }
     final pool = DesktopSyncPool(
       runs,
-      flushDelay: flush,
       retryBaseDelay: const Duration(milliseconds: 100),
       uploadInterval: Duration.zero,
     );
+    await pool.setBatchSize(count);
     addTearDown(() async {
       pool.dispose();
       await db.close();
@@ -148,6 +145,58 @@ void main() {
     );
   }
 
+  testWidgets(
+    'below-limit images never upload on a timer; manual sync is explicit',
+    (tester) async {
+      final f = (await tester.runAsync(() => fixture(5)))!;
+      await tester.runAsync(() async {
+        await f.pool.setBatchSize(20);
+        await f.pool.refresh();
+      });
+      final publisher = _Publisher();
+      addTearDown(publisher.close);
+      f.pool.publisher = publisher;
+      await tester.pump(const Duration(minutes: 10));
+      expect(publisher.attempts, isEmpty);
+      expect(f.pool.pending, 5);
+      await tester.runAsync(() => f.pool.syncNow());
+      expect(publisher.attempts.single, hasLength(5));
+    },
+  );
+
+  test(
+    'configured image limit is exact and a partial remainder stays local',
+    () async {
+      final f = await fixture(10);
+      await f.pool.setBatchSize(7);
+      final publisher = _Publisher();
+      addTearDown(publisher.close);
+      f.pool.publisher = publisher;
+      await f.pool.refresh();
+      await _until(() => publisher.attempts.isNotEmpty && !f.pool.syncing);
+      expect(publisher.attempts.single, hasLength(7));
+      expect(f.pool.pending, 3);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      expect(publisher.attempts, hasLength(1));
+      await f.pool.setBatchSize(3);
+      await _until(() => publisher.attempts.length == 2 && !f.pool.syncing);
+      expect(publisher.attempts.last, hasLength(3));
+      expect(f.pool.pending, 0);
+    },
+  );
+
+  test('database limit changes reload; invalid values never replace saved settings', () async {
+    final f = await fixture(5);
+    await f.pool.setBatchSize(25);
+    await expectLater(f.pool.setBatchSize(0), throwsRangeError);
+    await expectLater(f.pool.setBatchSize(501), throwsRangeError);
+    expect(f.pool.batchSize, 25);
+    await SettingsRepository(f.db)
+        .setSetting(f.pool.settingsKey, '{"imagesPerBatch":10}');
+    await f.pool.refresh();
+    expect(f.pool.batchSize, 10);
+  });
+
   test(
     'restart reloads a failed 5-image pool from file-backed SQLite',
     () async {
@@ -164,10 +213,7 @@ void main() {
       await f.db.close();
 
       final reopened = DatabaseService(workspace: f.db.workspace);
-      final restored = DesktopSyncPool(
-        DesktopImageRuns(reopened),
-        flushDelay: const Duration(milliseconds: 30),
-      );
+      final restored = DesktopSyncPool(DesktopImageRuns(reopened));
       final publisher = _Publisher();
       addTearDown(() async {
         restored.dispose();
@@ -223,7 +269,7 @@ void main() {
   test(
     'conflicting listings discard cached originals and source proofs',
     () async {
-      final f = await fixture(5, flush: const Duration(minutes: 2));
+      final f = await fixture(5);
       final key = '0' * 64;
       final folder = Directory(f.db.workspace.originalsDir('desktop-$key'));
       await folder.create(recursive: true);

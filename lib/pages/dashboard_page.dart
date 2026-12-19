@@ -153,7 +153,7 @@ class DashboardPage extends StatelessWidget {
     final status = isStopping
         ? 'Stopping after current bucket'
         : isProcessing
-        ? (run?.status ?? 'Preparing listing')
+        ? (active?.stage ?? run?.status ?? 'Preparing listing')
         : 'Idle';
 
     return ShadCard(

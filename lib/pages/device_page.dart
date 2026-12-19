@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+
 import '../models/device_info.dart';
 import '../models/processing_config.dart';
 import '../theme.dart';
@@ -95,6 +96,11 @@ class _DevicePageState extends State<DevicePage> {
             ],
           ),
           const SizedBox(height: 16),
+          Text(
+            'CPU settings control image encoding, not download speed. A 100% limit does not mean the CPU stays at 100%. Open Bucket to see downloads, encoding and server retry waits.',
+            style: theme.textTheme.muted,
+          ),
+          const SizedBox(height: 12),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -279,7 +285,9 @@ class _DevicePageState extends State<DevicePage> {
                 ),
                 child: Text(
                   '${widget.config.workerThreads}',
-                  style: theme.textTheme.p.copyWith(fontWeight: FontWeight.w700),
+                  style: theme.textTheme.p.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
               ShadIconButton.outline(
@@ -412,7 +420,7 @@ class _DevicePageState extends State<DevicePage> {
             value: info == null
                 ? 'Detecting...'
                 : '${DeviceInfo.formatBytes(info.totalRamBytes)} '
-                    '(${DeviceInfo.formatBytes(info.availableRamBytes)} available)',
+                      '(${DeviceInfo.formatBytes(info.availableRamBytes)} available)',
           ),
           _DeviceSpecRow(
             icon: LucideIcons.tv,
@@ -427,7 +435,7 @@ class _DevicePageState extends State<DevicePage> {
             value: info == null
                 ? 'Detecting...'
                 : '${DeviceInfo.formatBytes(info.totalStorageBytes)} '
-                    '(${DeviceInfo.formatBytes(info.availableStorageBytes)} free)',
+                      '(${DeviceInfo.formatBytes(info.availableStorageBytes)} free)',
           ),
           const ShadSeparator.horizontal(
             margin: EdgeInsets.symmetric(vertical: 12),
@@ -455,11 +463,7 @@ class _DevicePageState extends State<DevicePage> {
         children: [
           Row(
             children: [
-              const Icon(
-                LucideIcons.info,
-                size: 18,
-                color: FindMyTheme.orange,
-              ),
+              const Icon(LucideIcons.info, size: 18, color: FindMyTheme.orange),
               const SizedBox(width: 8),
               Text(
                 'Performance Mode Guide',
@@ -542,7 +546,9 @@ class _ProfileOptionCard extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text(
                   mode.label,
-                  style: theme.textTheme.p.copyWith(fontWeight: FontWeight.w700),
+                  style: theme.textTheme.p.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -611,16 +617,8 @@ class _LiveUsageRow extends StatelessWidget {
     final clamped = percent.clamp(0.0, 100.0);
     return Row(
       children: [
-        SizedBox(
-          width: 120,
-          child: Text(label, style: theme.textTheme.small),
-        ),
-        Expanded(
-          child: ShadProgress(
-            value: clamped / 100.0,
-            minHeight: 8,
-          ),
-        ),
+        SizedBox(width: 120, child: Text(label, style: theme.textTheme.small)),
+        Expanded(child: ShadProgress(value: clamped / 100.0, minHeight: 8)),
         const SizedBox(width: 10),
         SizedBox(
           width: 44,
@@ -661,9 +659,7 @@ class _GuideRow extends StatelessWidget {
             style: theme.textTheme.small.copyWith(fontWeight: FontWeight.w600),
           ),
         ),
-        Expanded(
-          child: Text(mode.guideText, style: theme.textTheme.muted),
-        ),
+        Expanded(child: Text(mode.guideText, style: theme.textTheme.muted)),
       ],
     );
   }

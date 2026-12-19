@@ -103,6 +103,7 @@ class SettingsPage extends StatelessWidget {
     final theme = ShadTheme.of(context);
     final pool = uploadPool;
     final waiting = pool?.waitingForNextBatch ?? 0;
+    final limit = pool?.batchSize ?? DesktopSyncPool.capacity;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -117,23 +118,23 @@ class SettingsPage extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text('Production sync', style: theme.textTheme.large),
+              if (pool != null)
+                _BatchSizeSetting(pool: pool, onCloudSync: onSyncNeon),
               const SizedBox(height: 8),
               Text(
-                '${math.min(waiting, DesktopSyncPool.capacity)} / ${DesktopSyncPool.capacity} images waiting for the next ZIP',
+                '${math.min(waiting, limit)} / $limit images waiting for the next ZIP',
               ),
               const SizedBox(height: 8),
               ShadProgress(
-                value: (waiting / DesktopSyncPool.capacity).clamp(0.0, 1.0),
+                value: (waiting / limit).clamp(0.0, 1.0),
                 minHeight: 6,
               ),
-              if (waiting > DesktopSyncPool.capacity)
-                Text(
-                  '${waiting - DesktopSyncPool.capacity} more images waiting locally.',
-                ),
+              if (waiting > limit)
+                Text('${waiting - limit} more images waiting locally.'),
               const SizedBox(height: 8),
               Text(
                 pool?.canPublish == true
-                    ? 'Sync starts at 500 images or after 2 minutes for a smaller pool. Temporary failures retry automatically.'
+                    ? 'Automatic sync waits for $limit ready images. No timed uploads. Sync now explicitly sends a smaller pool. Failed uploads retry automatically.'
                     : 'Sync now checks whether production accepts a single ZIP.',
                 style: theme.textTheme.muted,
               ),
@@ -748,4 +749,104 @@ class _NeonDbCardState extends State<_NeonDbCard> {
       },
     );
   }
+}
+
+class _BatchSizeSetting extends StatefulWidget {
+  const _BatchSizeSetting({required this.pool, this.onCloudSync});
+  final DesktopSyncPool pool;
+  final VoidCallback? onCloudSync;
+  @override
+  State<_BatchSizeSetting> createState() => _BatchSizeSettingState();
+}
+
+class _BatchSizeSettingState extends State<_BatchSizeSetting> {
+  late final TextEditingController _controller;
+  bool _saving = false;
+  bool _dirty = false;
+  String? _message;
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: '${widget.pool.batchSize}');
+  }
+
+  @override
+  void didUpdateWidget(covariant _BatchSizeSetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_dirty && !_saving) _controller.text = '${widget.pool.batchSize}';
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final size = int.tryParse(_controller.text.trim());
+    if (size == null || size < 1 || size > DesktopSyncPool.capacity) {
+      setState(() => _message = 'Enter a whole number from 1 to 500 images.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _message = null;
+    });
+    try {
+      await widget.pool.setBatchSize(size);
+      if (!mounted) return;
+      setState(() {
+        _dirty = false;
+        _message = 'Saved $size images per ZIP in the local database.';
+      });
+      widget.onCloudSync?.call();
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _message =
+              'Could not save the limit. The previous value remains active.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Images per production ZIP (1–500)'),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+              width: 180,
+              child: ShadInput(
+                controller: _controller,
+                keyboardType: TextInputType.number,
+                enabled: !_saving,
+                onChanged: (_) => _dirty = true,
+              ),
+            ),
+            ShadButton.outline(
+              enabled: !_saving,
+              onPressed: _save,
+              child: Text(_saving ? 'Saving…' : 'Save sync limit'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          _message ?? 'Counts source images, not listings or output variants. Shared through Neon when connected.',
+          style: ShadTheme.of(context).textTheme.muted,
+        ),
+      ],
+    ),
+  );
 }

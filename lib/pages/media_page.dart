@@ -105,6 +105,7 @@ class MediaPageState extends State<MediaPage> {
   bool _refreshListingsAfterBatch = false;
   String? _totalsError;
   bool _productionSnapshotChanged = false;
+  String? _activeStage;
 
   Future<void> refreshProductionSnapshot() async {
     if (!mounted ||
@@ -231,6 +232,7 @@ class MediaPageState extends State<MediaPage> {
             record: item.record,
             run: _runs[key],
             isActive: key == activeKey,
+            stage: key == activeKey ? _activeStage : null,
           );
         }(),
     ]);
@@ -519,6 +521,7 @@ class MediaPageState extends State<MediaPage> {
             widget.onBucketChanged?.call(true, _bucketSize, _stopRequested);
             _emitBucketItems(bucket, activeKey: key);
             attempted = true;
+            _activeStage = 'Checking current originals in production';
             processingTime.start();
             try {
               await runs.process(
@@ -531,6 +534,10 @@ class MediaPageState extends State<MediaPage> {
                     (_manualRun && _pauseRequested && !_stopRequested),
                 onImageProcessed: () {
                   processedImages++;
+                },
+                onStage: (stage) {
+                  _activeStage = stage;
+                  _emitBucketItems(bucket, activeKey: key);
                 },
                 onChanged: (run) {
                   if (run.status == 'Retry needed' || run.status == 'Waiting') {

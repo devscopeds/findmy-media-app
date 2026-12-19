@@ -68,7 +68,7 @@ class SyncHistoryPage extends StatelessWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            '${math.min(uploadPool.pending, DesktopSyncPool.capacity)} / ${DesktopSyncPool.capacity} images in upload pool',
+                            '${math.min(uploadPool.pending, uploadPool.batchSize)} / ${uploadPool.batchSize} images in upload pool',
                             style: theme.textTheme.small.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
@@ -84,8 +84,10 @@ class SyncHistoryPage extends StatelessWidget {
                     ),
                     const SizedBox(height: 8),
                     ShadProgress(
-                      value: (uploadPool.pending / DesktopSyncPool.capacity)
-                          .clamp(0.0, 1.0),
+                      value: (uploadPool.pending / uploadPool.batchSize).clamp(
+                        0.0,
+                        1.0,
+                      ),
                       minHeight: 6,
                     ),
                     if (uploadPool.syncStatus != null) ...[

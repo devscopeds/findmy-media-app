@@ -89,7 +89,7 @@ class PipelineStatusPanel extends StatelessWidget {
                     if (onOpenRecovery != null)
                       ShadButton.ghost(
                         onPressed: onOpenRecovery,
-                        child: const Text('View recovery'),
+                        child: const Text('View Bucket'),
                       ),
                     if (pipeline.attention > 0)
                       ShadButton.ghost(
@@ -162,7 +162,7 @@ class PipelineStatusPanel extends StatelessWidget {
                     ),
                     metric(
                       'Recovery',
-                      '${pipeline.scheduledRetries} retrying · ${pipeline.attention} need attention',
+                      '${pipeline.scheduledImages} images queued · ${pipeline.attentionImages} need attention',
                       pipeline.recoveryStatus,
                     ),
                   ],

@@ -58,7 +58,6 @@ class AppSidebar extends StatelessWidget {
     NavItemData(label: 'Test', icon: LucideIcons.flaskConical),
     NavItemData(label: 'Sync History', icon: LucideIcons.cloudUpload),
     NavItemData(label: 'Settings', icon: LucideIcons.settings),
-    NavItemData(label: 'Recovery', icon: LucideIcons.refreshCw),
   ];
 
   @override

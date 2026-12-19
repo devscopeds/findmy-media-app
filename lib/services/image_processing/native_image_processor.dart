@@ -1,8 +1,10 @@
 import 'dart:io';
 import 'dart:math' as math;
+
 import 'package:crypto/crypto.dart';
 import 'package:image_transform/image_transform.dart';
 import 'package:path/path.dart' as p;
+
 import '../../models/processing_config.dart';
 import 'image_validation.dart';
 import 'seo_naming.dart';
@@ -67,6 +69,7 @@ class NativeImageProcessor {
 
   ImageTransformer? _standardTransformer;
   ImageTransformer? _extendedTransformer;
+  Future<ImageTransformer>? _extendedCreating;
   int _configuredWorkers = 0;
   int _configuredVipsThreads = 0;
 
@@ -75,7 +78,7 @@ class NativeImageProcessor {
     final vipsThreads = switch (config.performanceMode) {
       PerformanceMode.low => 1,
       PerformanceMode.balanced => 2,
-      PerformanceMode.high => math.max(2, (config.workerThreads / 2).ceil()),
+      PerformanceMode.high => workers,
     };
 
     if (_standardTransformer != null &&
@@ -111,7 +114,8 @@ class NativeImageProcessor {
     await configure(config);
     if (!extended) return _standardTransformer!;
 
-    return _extendedTransformer ??= await ImageTransformer.create(
+    if (_extendedTransformer case final transformer?) return transformer;
+    return _extendedCreating ??= ImageTransformer.create(
       TransformerConfig(
         backend: BackendPreference.ffi,
         workers: _configuredWorkers,
@@ -125,7 +129,7 @@ class NativeImageProcessor {
           ImageFormat.other,
         },
       ),
-    );
+    ).then((transformer) => _extendedTransformer = transformer);
   }
 
   Future<ProcessedImageBundle> processFile({
@@ -153,28 +157,24 @@ class NativeImageProcessor {
 
     // Fast path for smaller images: generate both variants in one transform call.
     if (pixels <= 3000000) {
-      final fast = await transformer.transform(
-        input,
-        const [
-          ImageOutput(
-            name: 'banner',
-            encode: Encode.webp(
-              quality: 82,
-              alphaQuality: 82,
-              effort: webpEffort,
-            ),
+      final fast = await transformer.transform(input, const [
+        ImageOutput(
+          name: 'banner',
+          encode: Encode.webp(
+            quality: 82,
+            alphaQuality: 82,
+            effort: webpEffort,
           ),
-          ImageOutput(
-            name: 'thumbnail',
-            encode: Encode.webp(
-              quality: 60,
-              alphaQuality: 60,
-              effort: webpEffort,
-            ),
+        ),
+        ImageOutput(
+          name: 'thumbnail',
+          encode: Encode.webp(
+            quality: 60,
+            alphaQuality: 60,
+            effort: webpEffort,
           ),
-        ],
-        options: _transformOptions,
-      );
+        ),
+      ], options: _transformOptions);
 
       OutputSuccess? findSuccess(TransformResult result, String name) {
         for (final outcome in result.successes) {
@@ -232,7 +232,11 @@ class NativeImageProcessor {
       final outBytes = out.bytes!;
       final fileName = '$variantName.webp';
       final outFile = File(p.join(outputDir, fileName));
-      await outFile.writeAsBytes(outBytes, mode: FileMode.writeOnly, flush: true);
+      await outFile.writeAsBytes(
+        outBytes,
+        mode: FileMode.writeOnly,
+        flush: true,
+      );
       variants.add(
         EncodedVariantOutput(
           name: fileName,
@@ -270,16 +274,12 @@ class NativeImageProcessor {
     );
 
     if (best == null) {
-      final lossless = await transformer.transform(
-        input,
-        const [
-          ImageOutput(
-            name: 'out',
-            encode: Encode.webp(lossless: true, effort: webpEffort),
-          ),
-        ],
-        options: _transformOptions,
-      );
+      final lossless = await transformer.transform(input, const [
+        ImageOutput(
+          name: 'out',
+          encode: Encode.webp(lossless: true, effort: webpEffort),
+        ),
+      ], options: _transformOptions);
       final candidate = lossless.successes.firstOrNull;
       if (candidate != null &&
           candidate.bytes != null &&
@@ -321,21 +321,17 @@ class NativeImageProcessor {
     Resize? resize,
   }) async {
     Future<OutputSuccess?> encodeAt(int quality) async {
-      final res = await transformer.transform(
-        input,
-        [
-          ImageOutput(
-            name: 'out',
-            resize: resize,
-            encode: Encode.webp(
-              quality: quality,
-              alphaQuality: quality,
-              effort: webpEffort,
-            ),
+      final res = await transformer.transform(input, [
+        ImageOutput(
+          name: 'out',
+          resize: resize,
+          encode: Encode.webp(
+            quality: quality,
+            alphaQuality: quality,
+            effort: webpEffort,
           ),
-        ],
-        options: _transformOptions,
-      );
+        ),
+      ], options: _transformOptions);
       final candidate = res.successes.firstOrNull;
       if (candidate != null &&
           candidate.bytes != null &&
@@ -369,5 +365,6 @@ class NativeImageProcessor {
     await _extendedTransformer?.close();
     _standardTransformer = null;
     _extendedTransformer = null;
+    _extendedCreating = null;
   }
 }

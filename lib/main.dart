@@ -22,7 +22,6 @@ import 'pages/logs_page.dart';
 import 'pages/media_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/sync_history_page.dart';
-import 'pages/recovery_page.dart';
 import 'pages/test_page.dart';
 import 'services/config_persistence_service.dart';
 import 'services/device_info_service.dart';
@@ -396,6 +395,28 @@ class _MainShellState extends State<MainShell> {
     super.dispose();
   }
 
+  List<BucketItem> get _visibleBucketItems {
+    final service = widget.pipeline;
+    final active = service?.activeRecoveryItem;
+    if (service?.retryWorking != true || active == null) return _bucketItems;
+    return [
+      BucketItem(
+        feed: active.feed,
+        record: active.record,
+        run: service!.activeRecovery,
+        isActive: true,
+        stage: service.recoveryStage,
+        isRecovery: true,
+      ),
+      ..._bucketItems.where(
+        (i) =>
+            i.run?.isProcessed != true &&
+            DesktopImageRuns.keyFor(i.feed, i.record) !=
+                DesktopImageRuns.keyFor(active.feed, active.record),
+      ),
+    ];
+  }
+
   bool _retryWasWorking = false;
   DateTime? _lastProductionSnapshot;
   void _pipelineChanged() {
@@ -535,18 +556,22 @@ class _MainShellState extends State<MainShell> {
                 final remaining = widget.uploadPool.pending;
                 return AppSidebar(
                   selectedIndex: _visibleIndex,
-                  activeWorkers: _bucketRunning
+                  activeWorkers: widget.pipeline?.retryWorking == true
+                      ? 1
+                      : _bucketRunning
                       ? _bucketItems.where((item) => item.isActive).length
                       : snapshot.activeWorkerCount,
                   completedCount: _localCompleted,
                   remainingCount: remaining,
-                  progress: (remaining / DesktopSyncPool.capacity).clamp(
+                  progress: (remaining / widget.uploadPool.batchSize).clamp(
                     0.0,
                     1.0,
                   ),
                   isProcessing:
-                      _bucketRunning || snapshot.status == WorkerStatus.running,
-                  bucketCount: _bucketItems.fold<int>(
+                      _bucketRunning ||
+                      widget.pipeline?.retryWorking == true ||
+                      snapshot.status == WorkerStatus.running,
+                  bucketCount: _visibleBucketItems.fold<int>(
                     0,
                     (total, item) => total + item.record.bucketImageCount,
                   ),
@@ -654,19 +679,22 @@ class _MainShellState extends State<MainShell> {
                                     readyToSync: widget.uploadPool.pending,
                                     pipeline: widget.pipeline,
                                     onOpenRecovery: () =>
-                                        setState(() => _selectedIndex = 9),
+                                        setState(() => _selectedIndex = 2),
                                     uploadPool: widget.uploadPool,
                                     lastRunner: _lastRunner,
                                     logs: widget.uploadPool.logs,
-                                    bucket: _bucketItems,
-                                    isProcessing: _bucketRunning,
+                                    bucket: _visibleBucketItems,
+                                    isProcessing:
+                                        _bucketRunning ||
+                                        widget.pipeline?.retryWorking == true,
                                     isStopping: _bucketStopping,
                                   ),
-                                  9 when widget.pipeline != null =>
-                                    RecoveryPage(pipeline: widget.pipeline!),
                                   2 => BucketPage(
-                                    items: _bucketItems,
-                                    isProcessing: _bucketRunning,
+                                    items: _visibleBucketItems,
+                                    pipeline: widget.pipeline,
+                                    isProcessing:
+                                        _bucketRunning ||
+                                        widget.pipeline?.retryWorking == true,
                                     isStopping: _bucketStopping,
                                   ),
                                   4 => LogsPage(logs: widget.uploadPool.logs),
@@ -769,7 +797,7 @@ class _MainShellState extends State<MainShell> {
                           runs: widget.desktopRuns,
                           pipeline: widget.pipeline,
                           onOpenRecovery: () =>
-                              setState(() => _selectedIndex = 9),
+                              setState(() => _selectedIndex = 2),
                           uploadPool: widget.uploadPool,
                           onRunSettled: (run) async {
                             unawaited(widget.pipeline?.refresh(force: true));

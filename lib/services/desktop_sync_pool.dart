@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:isolate';
 import 'dart:io';
 import 'dart:math' as math;
@@ -7,6 +8,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/storage/storage_service.dart';
 import '../core/storage/workspace_manager.dart';
+import '../core/database/repositories/settings_repository.dart';
 import '../models/service_state.dart';
 import 'desktop_image_runs.dart';
 import 'production_media_reader.dart';
@@ -25,12 +27,10 @@ typedef SyncPoolItem = ({
 class DesktopSyncPool extends ChangeNotifier {
   DesktopSyncPool(
     this.runs, {
-    this.flushDelay = const Duration(minutes: 2),
     this.retryBaseDelay = const Duration(seconds: 30),
     this.uploadInterval = const Duration(seconds: 13),
   });
 
-  final Duration flushDelay;
   final Duration retryBaseDelay;
   final Duration uploadInterval;
   final _retryRandom = math.Random();
@@ -39,6 +39,41 @@ class DesktopSyncPool extends ChangeNotifier {
   DateTime? nextRetryAt;
 
   static const capacity = 500;
+  int batchSize = capacity;
+  bool _settingsLoaded = false;
+  String? settingsError;
+  String get settingsKey =>
+      'desktop-production-sync:${ProductionMediaReader.origin}';
+
+  Future<void> loadSettings() async {
+    final raw = await SettingsRepository(runs.database).getSetting(settingsKey);
+    if (raw != null) {
+      final saved = jsonDecode(raw) as Map;
+      final size = saved['imagesPerBatch'];
+      if (size is int && size >= 1 && size <= capacity) batchSize = size;
+    }
+    _settingsLoaded = true;
+    _scheduleAutomatic();
+    _changed();
+  }
+
+  Future<void> setBatchSize(int images) async {
+    if (images < 1 || images > capacity) {
+      throw RangeError.range(images, 1, capacity);
+    }
+    await SettingsRepository(runs.database)
+        .setSetting(settingsKey, jsonEncode({'imagesPerBatch': images}));
+    batchSize = images;
+    _settingsLoaded = true;
+    settingsError = null;
+    if (nextRetryAt == null) {
+      _automaticTimer?.cancel();
+      _automaticTimer = null;
+    }
+    _scheduleAutomatic();
+    _changed();
+  }
+
   final _uploadClock = Stopwatch()..start();
   Duration? _lastUploadStarted;
   final DesktopImageRuns runs;
@@ -71,17 +106,15 @@ class DesktopSyncPool extends ChangeNotifier {
         reverting ||
         syncFailed ||
         publisher == null ||
-        pending == 0 ||
+        !_settingsLoaded ||
+        pending < batchSize ||
         _automaticTimer != null) {
       return;
     }
-    _automaticTimer = Timer(
-      pending >= capacity ? Duration.zero : flushDelay,
-      () {
-        _automaticTimer = null;
-        unawaited(syncNow());
-      },
-    );
+    _automaticTimer = Timer(Duration.zero, () {
+      _automaticTimer = null;
+      unawaited(syncNow(automatic: true));
+    });
   }
 
   void _scheduleRetry(ProductionMediaReader reader, Duration? serverDelay) {
@@ -132,6 +165,7 @@ class DesktopSyncPool extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
+    await loadSettings();
     if (!syncing) await runs.requeueUnavailableOutputs();
     await _refreshCounts();
     final db = await runs.database.database;
@@ -232,7 +266,7 @@ class DesktopSyncPool extends ChangeNotifier {
           source: source.cast<String, String>(),
           variants: variants,
         ));
-        if (pool.length == capacity) return pool;
+        if (pool.length == batchSize) return pool;
       }
     }
     return pool;
@@ -240,9 +274,10 @@ class DesktopSyncPool extends ChangeNotifier {
 
   Future<void> listingCompleted() async {
     if (_disposed) return;
+    if (!_settingsLoaded) await loadSettings();
     await _refreshCounts();
     _changed();
-    if (pending >= capacity &&
+    if (pending >= batchSize &&
         canPublish &&
         !syncFailed &&
         nextRetryAt == null) {
@@ -297,10 +332,12 @@ class DesktopSyncPool extends ChangeNotifier {
     _autoRequested = false;
     syncFailed = false;
     syncedImages = 0;
-    syncTotal = pending.clamp(0, capacity);
+    final limit = batchSize;
+    syncTotal = pending.clamp(0, limit);
     _showSyncStatus('Checking images ready to sync…');
     var reference = '';
     try {
+      await loadSettings();
       if (!runs.database.inMemory) {
         final file = File(
           '${runs.database.workspace.dataDir}${Platform.pathSeparator}desktop-upload.lock',
@@ -330,11 +367,11 @@ class DesktopSyncPool extends ChangeNotifier {
       var requireFullBatch = automatic;
       while (!_disposed && publisher == reader) {
         final images = await items();
-        if (requireFullBatch && images.length < capacity) {
+        if (requireFullBatch && images.length < batchSize) {
           await _refreshCounts();
           if (syncedImages == 0) {
             syncTotal = 0;
-            _showSyncStatus('Waiting for 500 ready images.');
+            _showSyncStatus('Waiting for $batchSize ready images.');
           }
           return;
         }
@@ -522,7 +559,7 @@ class DesktopSyncPool extends ChangeNotifier {
       _activeBatchIds = const {};
       final startNext =
           _autoRequested &&
-          pending >= capacity &&
+          pending >= batchSize &&
           !syncFailed &&
           !_disposed &&
           publisher == reader;

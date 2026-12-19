@@ -488,6 +488,7 @@ class DesktopImageRuns {
     String key,
     int slot, {
     bool Function()? cancelled,
+    void Function(String)? onStatus,
   }) async {
     final directory = Directory(p.join(_originals(key).path, '$slot'));
     await directory.create(recursive: true);
@@ -509,6 +510,7 @@ class DesktopImageRuns {
       record,
       slot,
       File(p.join(directory.path, 'download')),
+      onStatus: onStatus,
     );
     return download.rename(
       p.join(directory.path, 'original${p.extension(download.path)}'),
@@ -930,7 +932,9 @@ class DesktopImageRuns {
     final title = record.listingSlug.isEmpty
         ? 'Listing ${record.listingId}'
         : record.listingSlug.replaceAll('-', ' ');
-    var expected = previous?.expected ?? 0;
+    var expected = (previous?.expected ?? 0) > 0
+        ? previous!.expected
+        : record.bucketImageCount;
     Future<void> save(String status, [String? error]) async {
       final row = <String, Object?>{
         'key': key,
@@ -957,74 +961,79 @@ class DesktopImageRuns {
     try {
       await save('Processing');
       onStage?.call('Checking current originals in production');
-      final slots = await reader.pendingSlots(feed, record);
+      final slots = await reader.pendingSlots(feed, record, onStatus: onStage);
       if (slots.isEmpty) {
-        if (record.expected == 0) {
-          expected = 0;
+        final page = await reader.list(
+          feed,
+          MediaReportFilter.imported,
+          1,
+          record.sourceId,
+          'source',
+        );
+        final current = page.records
+            .where(
+              (r) =>
+                  r.sourceId == record.sourceId &&
+                  r.provider == record.provider,
+            )
+            .firstOrNull;
+        if (current != null) expected = current.bucketImageCount;
+        if (current != null && current.expected == 0) {
+          outputs.clear();
+          mediaIds.clear();
           await save('No images');
           await clearProcessingRetry(key);
-        } else {
-          final page = await reader.list(
-            feed,
-            MediaReportFilter.imported,
-            1,
-            record.sourceId,
-            'source',
-          );
-          final current = page.records
-              .where(
-                (r) =>
-                    r.sourceId == record.sourceId &&
-                    r.provider == record.provider,
-              )
-              .firstOrNull;
-          if (current != null &&
-              current.ready >= record.bucketImageCount &&
-              record.bucketImageCount > 0) {
-            outputs.clear();
-            mediaIds.clear();
-            await save('Published elsewhere');
-            await clearProcessingRetry(key);
-            onStage?.call('Already published in production by another device');
-            return;
-          }
-          await save(
-            'Waiting',
-            'The feed has no downloadable pending originals.',
-          );
-          await scheduleProcessingRetry((
-            feed: feed,
-            record: record,
-          ), 'The feed has no downloadable pending originals.');
+          return;
         }
+        if (current != null &&
+            current.ready >= current.bucketImageCount &&
+            current.bucketImageCount > 0) {
+          outputs.clear();
+          mediaIds.clear();
+          await save('Published elsewhere');
+          await clearProcessingRetry(key);
+          onStage?.call('Already published in production by another device');
+          return;
+        }
+        await save(
+          'Waiting',
+          'The feed has no downloadable pending originals.',
+        );
+        await scheduleProcessingRetry((
+          feed: feed,
+          record: record,
+        ), 'The feed has no downloadable pending originals.');
         return;
       }
       final needed = slots.toSet();
       outputs.removeWhere((slot, _) => !needed.contains(int.tryParse(slot)));
       expected = needed.length;
       await save('Processing');
-      for (final slot in needed) {
+      await processor.configure(config);
+      Future<void> processSlot(int slot) async {
         if (paused()) {
-          await save('Paused');
-          return;
+          throw const LocalCapacityPaused();
         }
         final existing = outputs['$slot'];
         if (existing != null &&
+            existing.isNotEmpty &&
             (!reader.supportsImageProofs || existing.first['source'] != null) &&
             await _matchesCheckpoint(existing)) {
-          continue;
+          return;
         }
         final gate = waitForCapacity;
         if (gate != null && !await gate(paused)) {
-          await save('Paused');
-          return;
+          throw const LocalCapacityPaused();
         }
         outputs.remove('$slot');
         final destination = Directory(
           p.join(database.workspace.processedRootDir, 'desktop', key, '$slot'),
         );
         await destination.create(recursive: true);
-        onStage?.call('Downloading image ${outputs.length + 1} of $expected');
+        onStage?.call(
+          'Downloading source image ${slot + 1} · ${outputs.length}/$expected saved · ${config.imageConcurrency} image lane(s)',
+        );
+        final sourceTime = Stopwatch()..start();
         final original = await _original(
           reader,
           feed,
@@ -1032,9 +1041,13 @@ class DesktopImageRuns {
           key,
           slot,
           cancelled: paused,
+          onStatus: onStage,
         );
+        sourceTime.stop();
         try {
-          onStage?.call('Encoding image ${outputs.length + 1} of $expected');
+          onStage?.call(
+            'Encoding source image ${slot + 1} · ${outputs.length}/$expected saved · ${config.workerThreads} threads available',
+          );
           final encodingTime = Stopwatch()..start();
           final originalBytes = await original.length();
           final image = await processor.processFile(
@@ -1059,6 +1072,7 @@ class DesktopImageRuns {
                 'bytes': variant.bytes,
                 'originalBytes': originalBytes,
                 'processingMs': encodingTime.elapsedMilliseconds,
+                'sourceReadMs': sourceTime.elapsedMilliseconds,
                 'sha256': variant.sha256,
                 if (source != null)
                   'source': {
@@ -1074,6 +1088,19 @@ class DesktopImageRuns {
         }
         await save('Processing');
         onImageProcessed?.call();
+      }
+
+      final work = needed.toList();
+      for (
+        var start = 0;
+        start < work.length;
+        start += config.imageConcurrency
+      ) {
+        // Wait for every in-flight image before persisting a failure or disposing libvips.
+        await Future.wait([
+          for (final slot in work.skip(start).take(config.imageConcurrency))
+            processSlot(slot),
+        ], eagerError: false);
       }
       await save('Processed locally');
       await clearProcessingRetry(key);

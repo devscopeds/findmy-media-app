@@ -59,6 +59,43 @@ class DesktopPipelineService extends ChangeNotifier {
   int scheduledRetries = 0;
   List<RecoveryEntry> recovery = const [];
   DesktopImageRun? activeRecovery;
+  DesktopBatchItem? activeRecoveryItem;
+  int get unknownImageSources => recovery
+      .where(
+        (e) => e.run.expected <= 0 && (e.candidate?.record.expected ?? 0) <= 0,
+      )
+      .length;
+  int get scheduledImages => recovery
+      .where((e) => e.nextAttemptAt != null)
+      .fold(
+        0,
+        (n, e) =>
+            n +
+            ((e.run.expected > 0
+                        ? e.run.expected
+                        : e.candidate?.record.bucketImageCount ?? 0) -
+                    e.run.completed)
+                .clamp(0, 5),
+      );
+  int get attentionImages => recovery
+      .where((e) => e.nextAttemptAt == null)
+      .fold(
+        0,
+        (n, e) =>
+            n +
+            ((e.run.expected > 0
+                        ? e.run.expected
+                        : e.candidate?.record.bucketImageCount ?? 0) -
+                    e.run.completed)
+                .clamp(0, 5),
+      );
+  int get dueJobs => recovery
+      .where(
+        (e) =>
+            e.nextAttemptAt != null &&
+            !e.nextAttemptAt!.isAfter(DateTime.now()),
+      )
+      .length;
   String recoveryStage = '';
   String? lastRecoveryResult;
   DateTime? lastRecoveryProgressAt;
@@ -105,7 +142,9 @@ class DesktopPipelineService extends ChangeNotifier {
           ? 'Nothing scheduled. Use Retry failed to retry items needing attention.'
           : 'No local work to recover';
     }
-    return 'Recovery enabled. Scheduled jobs run when their retry time is due.';
+    return dueJobs > 0
+        ? '$scheduledImages images queued. One processing job runs at a time in Bucket.'
+        : '$scheduledImages images waiting for their retry time. See Bucket for times and reasons.';
   }
 
   void acceptProductionTotals(MediaTotals? totals) {
@@ -357,6 +396,7 @@ class DesktopPipelineService extends ChangeNotifier {
       retryWorking = true;
       _changed();
       final item = due.first;
+      activeRecoveryItem = item;
       activeRecovery = null;
       lastIssue = null;
       recoveryStage = 'Starting listing ${item.record.listingId}';
@@ -393,6 +433,8 @@ class DesktopPipelineService extends ChangeNotifier {
       );
       await pool.listingCompleted();
       await refresh(force: true);
+      // Continue with other due work immediately, rather than adding a poll interval per listing.
+      _wakeRequested = true;
     } on ProductionMediaException catch (error) {
       lastIssue = error.message;
       if (error.needsSignIn) retriesPaused = true;

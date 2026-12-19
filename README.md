@@ -66,7 +66,12 @@ a local manifest and ZIP. Open the test folder to find past outputs.
 
 ## Automatic production sync and recovery
 
-Verified images upload at 500 images, or after two minutes for a smaller pool.
+Verified images upload only when the saved image limit is reached (default 500).
+Set Images per production ZIP in Settings to a whole number from 1 to 500.
+There is no timed small-pool upload. The limit counts original images, not
+listings or output variants. SQLite persists the value; Neon shares it between
+devices in the same environment using the latest saved setting. Shared settings
+are checked every 30 seconds when Neon is connected.
 Processing continues during sync. Sync now sends a smaller pool immediately.
 After sign-in or restart, the pool is reconstructed from SQLite and scheduled
 again. Unverified outputs require reprocessing before they can be published.
@@ -139,10 +144,11 @@ free space and failed jobs belong to the current device, so those values can dif
 between Windows and macOS. The pipeline footer shows the app version, OS and
 build revision; rebuild both platforms from the same commit when comparing them.
 
-Open Recovery from the sidebar or View recovery on the dashboard. Each listing
-shows its failure reason, attempt count and next retry time. Retry failed listings
-queues older interrupted jobs and resets their retry budget. Resume scheduled jobs
-only unpauses the existing queue. Live recovery shows the current listing,
+Open Bucket from the sidebar or View Bucket on the dashboard. Each listing
+shows its failure reason, attempt count and next retry time. Retry failed images
+queues older interrupted jobs and resets their retry budget. Resume retries
+only unpauses the existing queue. Normal and recovery processing share the same
+Bucket view; its retry cards show waiting times separately from the active job. Live recovery shows the current listing,
 download/encoding stage, saved-image progress and last result. Sync History tracks
 publication; Logs records recovery starts and results. Jobs without enough source
 identifiers must be reopened from Media. Transient failures retry with backoff and
@@ -155,3 +161,15 @@ before downloading; already-published listings finish as Published elsewhere.
 Older imported interrupted records remain visible for explicit recovery rather
 than being silently discarded. These changes do not change ZIP transport or its
 bounded temporary storage and cleanup rules.
+
+Recovery checks current production image counts for legacy zero-image records,
+and continues immediately to the next due job without an extra polling delay.
+API request retries report their attempt and waiting time in the active stage.
+
+High mode uses all configured libvips threads and overlaps up to two source-image
+jobs, including cached originals. Low and Balanced keep one image in flight.
+The bounded overlap protects memory on 8 GB devices, and every in-flight job
+finishes before failures are saved or the encoder is closed. Source reads and
+encoding durations appear on the Bucket card. Download API limits (30 originals
+per minute, two concurrent server downloads) still apply independently of CPU
+mode; raising CPU usage cannot speed up a server/network wait.

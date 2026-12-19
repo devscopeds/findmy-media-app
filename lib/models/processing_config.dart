@@ -83,6 +83,14 @@ class ProcessingConfig {
   final int workerThreads;
   final bool isDarkMode;
 
+  // Overlap native encoding and paced downloads without buffering a whole batch.
+  int get imageConcurrency =>
+      performanceMode == PerformanceMode.high &&
+          workerThreads >= 2 &&
+          cpuLimitPercent >= 75
+      ? 2
+      : 1;
+
   ProcessingConfig copyWith({
     PerformanceMode? performanceMode,
     int? cpuLimitPercent,

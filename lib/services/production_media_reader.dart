@@ -354,10 +354,14 @@ class ProductionMediaReader {
 
   Future<List<int>> pendingSlots(
     MediaFeed feed,
-    MediaReportRecord record,
-  ) async {
+    MediaReportRecord record, {
+    void Function(String)? onStatus,
+  }) async {
     await _paceOriginalRequest(binary: false);
-    final result = await _request(_originalPath(feed, record));
+    final result = await _request(
+      _originalPath(feed, record),
+      onStatus: onStatus,
+    );
     return (result['slots'] as List).cast<int>();
   }
 
@@ -365,8 +369,9 @@ class ProductionMediaReader {
     MediaFeed feed,
     MediaReportRecord record,
     int slot,
-    File target,
-  ) async {
+    File target, {
+    void Function(String)? onStatus,
+  }) async {
     await _paceOriginalRequest(binary: true);
     String? proof;
     String? listingId;
@@ -379,6 +384,7 @@ class ProductionMediaReader {
           listingId = headers.value('x-findmy-listing-id');
         },
       ),
+      onStatus: onStatus,
     );
     if (bytes.length < 12) {
       throw const FormatException('Image header is missing.');
@@ -418,6 +424,7 @@ class ProductionMediaReader {
   Future<Uint8List> _readWithRetry(
     Future<Uint8List> Function() operation, {
     bool enabled = true,
+    void Function(String)? onStatus,
   }) async {
     for (var attempt = 0; ; attempt++) {
       Duration? serverDelay;
@@ -440,7 +447,11 @@ class ProductionMediaReader {
           retryAfter: delay,
         );
       }
+      onStatus?.call(
+        'API request interrupted. Waiting ${delay.inSeconds}s before request attempt ${attempt + 2}/3.',
+      );
       await Future<void>.delayed(delay);
+      onStatus?.call('Retrying API request: attempt ${attempt + 2}/3');
     }
   }
 
@@ -449,11 +460,13 @@ class ProductionMediaReader {
     Map<String, String>? login,
     String method = 'GET',
     Map<String, Object>? payload,
+    void Function(String)? onStatus,
   }) async {
     final bytes = await _readWithRetry(
       () =>
           _responseBytes(path, login: login, method: method, payload: payload),
       enabled: login == null && method == 'GET',
+      onStatus: onStatus,
     );
     if (method == 'DELETE' && bytes.isEmpty) return {};
     final json = jsonDecode(utf8.decode(bytes));

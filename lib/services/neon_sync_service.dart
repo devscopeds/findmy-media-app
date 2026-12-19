@@ -56,6 +56,8 @@ class NeonSyncService extends ChangeNotifier {
   DateTime? _lastSyncedAt;
   Future<bool>? _syncOperation;
   Timer? _retryTimer;
+  Timer? _settingsTimer;
+  Future<void>? _settingsOperation;
   int _retryAttempt = 0;
 
   bool get configured => _url != null && _url!.isNotEmpty;
@@ -173,10 +175,14 @@ class NeonSyncService extends ChangeNotifier {
   }
 
   Future<bool> _startSync(DatabaseService database) {
+    if (_settingsOperation case final pending?) {
+      return pending.then((_) => _startSync(database));
+    }
     final active = _syncOperation;
     if (active != null) return active;
     final url = _url;
     if (_disposed || url == null) return Future.value(false);
+    _settingsTimer?.cancel();
     _retryTimer?.cancel();
     _retryTimer = null;
 
@@ -222,6 +228,9 @@ class NeonSyncService extends ChangeNotifier {
       _retryAttempt = 0;
       _lastSyncedAt = DateTime.now();
       _statusMessage = 'Synced with Neon PostgreSQL.';
+      _settingsTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+        if (!_syncing && !_disposed) unawaited(_pollSettings(database));
+      });
       return true;
     } catch (error) {
       _connected = false;
@@ -247,6 +256,7 @@ class NeonSyncService extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _url = null;
+    _settingsTimer?.cancel();
     _retryTimer?.cancel();
     _retryTimer = null;
     _retryAttempt = 0;
@@ -273,6 +283,12 @@ class NeonSyncService extends ChangeNotifier {
   }
 
   Future<void> _ensureSchema(Connection conn) async {
+    await conn.execute('''
+      CREATE TABLE IF NOT EXISTS desktop_sync_settings (
+        origin TEXT PRIMARY KEY, images_per_batch INTEGER NOT NULL
+          CHECK (images_per_batch BETWEEN 1 AND 500), updated_at TEXT NOT NULL
+      )
+    ''');
     await conn.execute('''
       CREATE TABLE IF NOT EXISTS desktop_image_runs (
         key TEXT PRIMARY KEY,
@@ -309,9 +325,108 @@ class NeonSyncService extends ChangeNotifier {
     ''');
   }
 
+  Future<void> _pollSettings(DatabaseService database) {
+    if (_settingsOperation != null || _syncing || _disposed) {
+      return Future.value();
+    }
+    final operation = _runSettingsPoll(database);
+    _settingsOperation = operation;
+    return operation.whenComplete(() => _settingsOperation = null);
+  }
+
+  Future<void> _runSettingsPoll(DatabaseService database) async {
+    final conn = _connection;
+    if (conn == null || !conn.isOpen || _syncing) return;
+    _syncing = true;
+    var changed = false;
+    try {
+      if (await _syncSharedSettings(conn, database)) {
+        _lastSyncedAt = DateTime.now();
+        changed = true;
+      }
+    } catch (_) {
+      // The normal reconnect flow retries the saved connection.
+      _settingsTimer?.cancel();
+      unawaited(
+        Future<void>.microtask(() async {
+          await _startSync(database);
+        }),
+      );
+    } finally {
+      _syncing = false;
+      if (changed) _notify();
+    }
+  }
+
+  Future<bool> _syncSharedSettings(
+    Connection conn,
+    DatabaseService database,
+  ) async {
+    final origin = ProductionMediaReader.origin;
+    final key = 'desktop-production-sync:$origin';
+    final db = await database.database;
+    final settings = await db.query(
+      'app_settings',
+      where: 'key=?',
+      whereArgs: [key],
+    );
+    for (final local in settings) {
+      final size =
+          (jsonDecode(local['value_json'] as String) as Map)['imagesPerBatch'];
+      if (size is! int || size < 1 || size > 500) continue;
+      await conn.execute(
+        Sql.named("""
+        INSERT INTO desktop_sync_settings(origin, images_per_batch, updated_at)
+        VALUES (@origin, @size, @updated)
+        ON CONFLICT(origin) DO UPDATE SET images_per_batch=EXCLUDED.images_per_batch,
+          updated_at=EXCLUDED.updated_at
+        WHERE desktop_sync_settings.updated_at < EXCLUDED.updated_at
+      """),
+        parameters: {
+          'origin': origin,
+          'size': size,
+          'updated': local['updated_at'],
+        },
+      );
+    }
+    final remote = await conn.execute(
+      Sql.named(
+        'SELECT images_per_batch, updated_at FROM desktop_sync_settings WHERE origin=@origin',
+      ),
+      parameters: {'origin': origin},
+    );
+    var changed = false;
+    await database.transaction((txn) async {
+      for (final row in remote) {
+        final value = row.toColumnMap();
+        final current = await txn.query(
+          'app_settings',
+          where: 'key=?',
+          whereArgs: [key],
+        );
+        if (current.isNotEmpty &&
+            DateTime.parse(current.single['updated_at'] as String)
+                    .compareTo(DateTime.parse(value['updated_at'] as String)) >=
+                0) {
+          continue;
+        }
+        await txn.insert('app_settings', {
+          'key': key,
+          'value_json': jsonEncode({
+            'imagesPerBatch': value['images_per_batch'],
+          }),
+          'updated_at': value['updated_at'],
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
   Future<void> _syncInternal(Connection conn, DatabaseService database) async {
     final origin = ProductionMediaReader.origin;
 
+    await _syncSharedSettings(conn, database);
     final snapshot = await database.transaction((txn) async {
       return (
         runs: await txn.query(
@@ -451,7 +566,7 @@ class NeonSyncService extends ChangeNotifier {
       }
     });
 
-    // 4. Pull Neon runs -> local SQLite (when missing locally or newer)
+    // 4. Pull published history; local unfinished work remains on this device.
     final remoteRuns = await conn.execute(
       Sql.named('''
         SELECT key, origin, title, status, outputs, media_ids,
@@ -549,6 +664,7 @@ class NeonSyncService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _settingsTimer?.cancel();
     _retryTimer?.cancel();
     unawaited(_closeConnection());
     super.dispose();

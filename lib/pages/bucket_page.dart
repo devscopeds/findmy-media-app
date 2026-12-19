@@ -6,6 +6,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../services/desktop_image_runs.dart';
 import '../services/production_media_reader.dart';
+import '../services/desktop_pipeline_service.dart';
+import '../models/recovery_entry.dart';
 
 class BucketItem {
   const BucketItem({
@@ -13,12 +15,16 @@ class BucketItem {
     required this.record,
     this.run,
     this.isActive = false,
+    this.stage,
+    this.isRecovery = false,
   });
 
   final MediaFeed feed;
   final MediaReportRecord record;
   final DesktopImageRun? run;
   final bool isActive;
+  final String? stage;
+  final bool isRecovery;
 }
 
 class BucketPage extends StatelessWidget {
@@ -27,11 +33,13 @@ class BucketPage extends StatelessWidget {
     required this.items,
     this.isProcessing = false,
     this.isStopping = false,
+    this.pipeline,
   });
 
   final List<BucketItem> items;
   final bool isProcessing;
   final bool isStopping;
+  final DesktopPipelineService? pipeline;
 
   @override
   Widget build(BuildContext context) {
@@ -39,9 +47,35 @@ class BucketPage extends StatelessWidget {
     final colors = theme.colorScheme;
     final imageCount = items.fold<int>(
       0,
-      (total, item) => total + item.record.bucketImageCount,
+      (total, item) =>
+          total +
+          ((item.run?.expected ?? 0) > 0
+              ? item.run!.expected
+              : item.record.bucketImageCount),
     );
-    final activeCount = items.where((item) => item.isActive).length;
+    final activeImages = items
+        .where((item) => item.isActive)
+        .fold<int>(
+          0,
+          (n, i) =>
+              n +
+              (((i.run?.expected ?? 0) > 0
+                          ? i.run!.expected
+                          : i.record.bucketImageCount) -
+                      (i.run?.completed ?? 0))
+                  .clamp(0, 5),
+        );
+    final retries =
+        pipeline?.recovery
+            .where(
+              (e) => !items.any(
+                (i) =>
+                    i.isActive &&
+                    DesktopImageRuns.keyFor(i.feed, i.record) == e.run.key,
+              ),
+            )
+            .toList() ??
+        <RecoveryEntry>[];
 
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -61,18 +95,59 @@ class BucketPage extends StatelessWidget {
                           ? 'No images in the processing bucket'
                           : isStopping
                           ? 'Finishing current bucket · $imageCount / 20 images'
-                          : '$activeCount active listings · $imageCount / 20 images',
+                          : '$activeImages images processing · $imageCount images in bucket',
                       style: theme.textTheme.muted,
                     ),
                   ],
                 ),
               ),
-              ShadBadge.secondary(child: Text('$imageCount / 20')),
+              ShadBadge.secondary(child: Text('$imageCount images')),
             ],
           ),
           const SizedBox(height: 16),
+          if (pipeline case final service?) ...[
+            Text(service.recoveryStatus, style: theme.textTheme.small),
+            Text(
+              '${service.scheduledImages} images queued for retry · ${service.attentionImages} images need attention',
+              style: theme.textTheme.muted,
+            ),
+            if (service.unknownImageSources > 0)
+              Text(
+                '${service.unknownImageSources} sources still need their current image count checked.',
+              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                ShadButton.outline(
+                  enabled:
+                      !service.retryWorking &&
+                      !service.queueingRecovery &&
+                      !service.foregroundRunning &&
+                      service.attention > 0,
+                  onPressed: () => service.retryFailed(),
+                  child: const Text('Retry failed images'),
+                ),
+                ShadButton.ghost(
+                  onPressed: () =>
+                      service.setRecoveryPaused(!service.retriesPaused),
+                  child: Text(
+                    service.retriesPaused ? 'Resume retries' : 'Pause retries',
+                  ),
+                ),
+              ],
+            ),
+            if (service.lastRecoveryResult != null)
+              Text(service.lastRecoveryResult!),
+            if (service.lastIssue != null)
+              Text(
+                service.lastIssue!,
+                style: TextStyle(color: colors.destructive),
+              ),
+            const SizedBox(height: 12),
+          ],
           Expanded(
-            child: items.isEmpty
+            child: items.isEmpty && retries.isEmpty
                 ? Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 420),
@@ -103,10 +178,63 @@ class BucketPage extends StatelessWidget {
                     ),
                   )
                 : ListView.separated(
-                    itemCount: items.length,
+                    itemCount: items.length + retries.length,
                     separatorBuilder: (_, _) => const SizedBox(height: 14),
-                    itemBuilder: (context, index) =>
-                        _BucketItemCard(item: items[index]),
+                    itemBuilder: (context, index) {
+                      if (index < items.length) {
+                        return _BucketItemCard(item: items[index]);
+                      }
+                      final entry = retries[index - items.length];
+                      final next = entry.nextAttemptAt?.toLocal();
+                      final remaining =
+                          ((entry.run.expected > 0
+                                      ? entry.run.expected
+                                      : entry
+                                                .candidate
+                                                ?.record
+                                                .bucketImageCount ??
+                                            0) -
+                                  entry.run.completed)
+                              .clamp(0, 5);
+                      return ShadCard(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${entry.run.title} · $remaining images to retry',
+                              style: theme.textTheme.small,
+                            ),
+                            Text(
+                              'Listing ${entry.run.listingId} · ${entry.attempts}/5 failed attempts',
+                            ),
+                            Text(entry.reason, style: theme.textTheme.muted),
+                            Text(
+                              next == null
+                                  ? 'Needs attention: no automatic retry scheduled.'
+                                  : next.isAfter(DateTime.now())
+                                  ? 'Waiting until $next'
+                                  : 'Ready to retry; waiting for the current job.',
+                            ),
+                            if (!entry.canRetry)
+                              const Text(
+                                'Source identifiers unavailable. Open this listing in Media.',
+                              ),
+                            ShadButton.ghost(
+                              enabled:
+                                  entry.canRetry &&
+                                  pipeline?.reader != null &&
+                                  pipeline?.retryWorking == false &&
+                                  pipeline?.foregroundRunning == false &&
+                                  pipeline?.queueingRecovery == false,
+                              onPressed: () =>
+                                  pipeline?.retryFailed(key: entry.run.key),
+                              child: const Text('Retry now'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
           ),
         ],
@@ -135,7 +263,9 @@ class _BucketItemCard extends StatelessWidget {
         ? (completed / expected).clamp(0.0, 1.0)
         : 0.0;
     final statusLabel = item.isActive
-        ? 'Processing'
+        ? item.isRecovery
+              ? 'Processing retry'
+              : 'Processing'
         : (run?.status ?? 'Queued in bucket');
 
     final slotEntries = (run?.outputs.entries.toList() ?? [])
@@ -176,7 +306,16 @@ class _BucketItemCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
+          if (item.stage != null)
+            Text(item.stage!, style: theme.textTheme.small),
           ShadProgress(value: progress, minHeight: 5),
+          if (slotEntries.isNotEmpty && slotEntries.last.value.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Last saved image: source/cache read ${((slotEntries.last.value.first['sourceReadMs'] as num? ?? 0) / 1000).toStringAsFixed(1)}s · encoding ${((slotEntries.last.value.first['processingMs'] as num? ?? 0) / 1000).toStringAsFixed(1)}s',
+              style: theme.textTheme.muted,
+            ),
+          ],
           if (run?.error != null) ...[
             const SizedBox(height: 8),
             Text(run!.error!, style: TextStyle(color: colors.destructive)),
@@ -184,7 +323,7 @@ class _BucketItemCard extends StatelessWidget {
           if (item.isActive && (expected == 0 || completed < expected)) ...[
             const SizedBox(height: 12),
             _ProcessingSlotRow(
-              slotLabel: 'Slot #${completed + 1}',
+              slotLabel: '${expected - completed} images remaining',
               provider: record.provider,
             ),
           ],

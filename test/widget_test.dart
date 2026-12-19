@@ -35,6 +35,40 @@ import 'package:media_service_app/core/storage/storage_service.dart';
 import 'package:media_service_app/services/zip_service.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+class _ConcurrentMediaFixture extends _MediaReportFixture {
+  final gate = Completer<void>();
+  int active = 0;
+  int maximumActive = 0;
+  bool failSecond = false;
+  @override
+  Future<File> saveOriginal(
+    MediaFeed feed,
+    MediaReportRecord record,
+    int slot,
+    File target, {
+    void Function(String)? onStatus,
+  }) async {
+    active++;
+    if (active > maximumActive) maximumActive = active;
+    if (active == 2 && !gate.isCompleted) gate.complete();
+    try {
+      await gate.future.timeout(const Duration(seconds: 3));
+      if (slot == 1 && failSecond) {
+        throw const SocketException('Fixture interrupted');
+      }
+      return await super.saveOriginal(
+        feed,
+        record,
+        slot,
+        target,
+        onStatus: onStatus,
+      );
+    } finally {
+      active--;
+    }
+  }
+}
+
 class _MediaReportFixture extends ProductionMediaReader {
   @override
   Future<void> refreshCapabilities() async {}
@@ -44,16 +78,18 @@ class _MediaReportFixture extends ProductionMediaReader {
   @override
   Future<List<int>> pendingSlots(
     MediaFeed feed,
-    MediaReportRecord record,
-  ) async => [0, 1];
+    MediaReportRecord record, {
+    void Function(String)? onStatus,
+  }) async => [0, 1];
 
   @override
   Future<File> saveOriginal(
     MediaFeed feed,
     MediaReportRecord record,
     int slot,
-    File target,
-  ) {
+    File target, {
+    void Function(String)? onStatus,
+  }) {
     downloads.add(slot);
     return File('${target.path}.png').writeAsBytes(
       base64Decode(
@@ -373,6 +409,76 @@ class _FakeDeviceInfoService implements DeviceInfoService {
 }
 
 void main() {
+  test(
+    'High mode overlaps two image jobs, preserves checkpoints after one fails',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'high-image-pipeline-',
+      );
+      final db = DatabaseService(
+        workspace: WorkspaceManager(customRootPath: root.path),
+        inMemory: true,
+      );
+      final runs = DesktopImageRuns(db);
+      final reader = _ConcurrentMediaFixture()..failSecond = true;
+      addTearDown(() async {
+        reader.close();
+        await db.close();
+        await root.delete(recursive: true);
+      });
+      final record = MediaReportRecord.fromJson({
+        'external_id': 'fixture',
+        'provider': 'prop data',
+        'public_source_id': '123',
+        'image_total': 2,
+      });
+      final high = ProcessingConfig.defaults(8).copyWith(
+        performanceMode: PerformanceMode.high,
+        workerThreads: 8,
+        cpuLimitPercent: 100,
+      );
+      expect(high.imageConcurrency, 2);
+      expect(
+        high.copyWith(performanceMode: PerformanceMode.low).imageConcurrency,
+        1,
+      );
+      expect(high.copyWith(workerThreads: 1).imageConcurrency, 1);
+      DesktopImageRun? result;
+      await runs.process(
+        reader: reader,
+        feed: MediaFeed.property,
+        record: record,
+        config: high,
+        paused: () => false,
+        onChanged: (run) => result = run,
+      );
+      expect(reader.maximumActive, 2);
+      expect(reader.active, 0);
+      expect(result!.status, 'Retry needed');
+      expect(result!.completed, 1);
+      final checkpoint = result!.mediaId('0');
+      reader.failSecond = false;
+      await runs.process(
+        reader: reader,
+        feed: MediaFeed.property,
+        record: record,
+        config: high,
+        paused: () => false,
+        onChanged: (run) => result = run,
+        automaticRetry: true,
+      );
+      expect(result!.status, 'Processed locally');
+      expect(result!.completed, 2);
+      expect(result!.mediaId('0'), checkpoint);
+      expect(result!.outputs['1']!.first['sourceReadMs'], isNonNegative);
+      for (final slot in ['0', '1']) {
+        for (final variant in result!.variants(slot)) {
+          expect(await File(variant.path).exists(), isTrue);
+        }
+      }
+    },
+  );
+
   test('ProcessingConfig validation clamps threads without changing mode', () {
     const config = ProcessingConfig(
       performanceMode: PerformanceMode.high,

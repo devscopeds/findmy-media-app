@@ -6,7 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:media_service_app/models/recovery_entry.dart';
-import 'package:media_service_app/pages/recovery_page.dart';
+import 'package:media_service_app/pages/bucket_page.dart';
+import 'package:media_service_app/pages/settings_page.dart';
 import 'package:media_service_app/widgets/pipeline_status_panel.dart';
 import 'package:media_service_app/core/database/database_service.dart';
 import 'package:media_service_app/core/storage/workspace_manager.dart';
@@ -18,6 +19,7 @@ import 'package:media_service_app/services/neon_sync_service.dart';
 import 'package:media_service_app/services/production_media_reader.dart';
 
 class _Reader extends ProductionMediaReader {
+  int ready = 5;
   int calls = 0;
   bool fail = false;
   Completer<MediaTotals>? response;
@@ -39,8 +41,9 @@ class _Reader extends ProductionMediaReader {
   @override
   Future<List<int>> pendingSlots(
     MediaFeed feed,
-    MediaReportRecord record,
-  ) async => [];
+    MediaReportRecord record, {
+    void Function(String)? onStatus,
+  }) async => [];
 
   @override
   Future<MediaReportPage> list(
@@ -56,7 +59,7 @@ class _Reader extends ProductionMediaReader {
         'provider': 'prop data',
         'public_source_id': '123',
         'image_total': 5,
-        'image_count': 5,
+        'image_count': ready,
       },
     ],
     'total': 1,
@@ -107,16 +110,47 @@ void main() {
       final reader = _Reader();
       pipeline.reader = reader;
       addTearDown(reader.close);
-      await tester.pumpWidget(ShadApp(home: RecoveryPage(pipeline: pipeline)));
+      await tester.pumpWidget(
+        ShadApp(
+          home: BucketPage(pipeline: pipeline, items: const []),
+        ),
+      );
       await tester.pump();
-      expect(find.text('Downloading image 2 of 5'), findsOneWidget);
-      expect(find.text('1 / 5 images checkpointed'), findsOneWidget);
       expect(find.text('Original download timed out'), findsOneWidget);
       expect(
-        find.textContaining('Source identifiers are missing'),
+        find.textContaining('Source identifiers unavailable'),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
+      final activeRecord = MediaReportRecord.fromJson({
+        'external_id': 'active',
+        'provider': 'prop data',
+        'public_source_id': '999',
+        'image_total': 5,
+        'listing_slug': 'active-images',
+      });
+      await tester.pumpWidget(
+        ShadApp(
+          home: BucketPage(
+            pipeline: pipeline,
+            isProcessing: true,
+            items: [
+              BucketItem(
+                feed: MediaFeed.property,
+                record: activeRecord,
+                isActive: true,
+                isRecovery: true,
+                stage: 'Encoding source image 2',
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Processing retry'), findsOneWidget);
+      expect(find.text('Encoding source image 2'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
       await tester.pumpWidget(
         ShadApp(
           home: Center(
@@ -132,11 +166,56 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.text('View recovery'), findsOneWidget);
+      expect(find.text('View Bucket'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+  testWidgets('Settings validates and saves an image-based production limit', (
+    tester,
+  ) async {
+    final db = DatabaseService(workspace: WorkspaceManager(), inMemory: true);
+    final pool = DesktopSyncPool(DesktopImageRuns(db));
+    addTearDown(() async {
+      pool.dispose();
+      await db.close();
+    });
+    await tester.pumpWidget(
+      ShadApp(
+        home: SettingsPage(
+          config: ProcessingConfig.defaults(8),
+          onConfigChanged: (_) {},
+          uploadPool: pool,
+        ),
+      ),
+    );
+    await tester.enterText(find.byType(EditableText).first, '0');
+    await tester.tap(find.text('Save sync limit'));
+    await tester.pump();
+    expect(
+      find.text('Enter a whole number from 1 to 500 images.'),
+      findsOneWidget,
+    );
+    expect(pool.batchSize, 500);
+    await tester.enterText(find.byType(EditableText).first, '25');
+    await tester.tap(find.text('Save sync limit'));
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (pool.batchSize != 25 && DateTime.now().isBefore(deadline)) {
+      // Drive widget microtasks as well as SQLite's real isolate messages.
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    await tester.pump();
+    expect(pool.batchSize, 25);
+    expect(
+      find.text('Saved 25 images per ZIP in the local database.'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   test(
     'cloud history cannot overwrite unfinished work or share local paths',
     () {
@@ -298,6 +377,61 @@ void main() {
         expect(stages.last, contains('another device'));
         expect(await runs.dueProcessingRetries(), isEmpty);
         expect(await runs.recoveryEntries(), isEmpty);
+      },
+    );
+    test(
+      'empty originals consume retry budget and eventually need attention',
+      () async {
+        reader.ready = 0;
+        await seed('Waiting');
+        for (var n = 0; n < 5; n++) {
+          await runs.process(
+            reader: reader,
+            feed: item.feed,
+            record: item.record,
+            config: ProcessingConfig.defaults(1),
+            paused: () => false,
+            onChanged: (_) {},
+            automaticRetry: true,
+          );
+        }
+        final entry = (await runs.recoveryEntries()).single;
+        expect(entry.attempts, 5);
+        expect(entry.nextAttemptAt, isNull);
+        expect(entry.run.expected, 5);
+        expect(
+          await runs.dueProcessingRetries(
+            now: DateTime.now().add(const Duration(days: 1)),
+          ),
+          isEmpty,
+        );
+      },
+    );
+    test(
+      'legacy zero-image jobs check current production before clearing retry',
+      () async {
+        reader.ready = 0;
+        await seed('Waiting');
+        await (await db.database).update('desktop_image_runs', {'expected': 0});
+        final stale = MediaReportRecord.fromJson({
+          'external_id': 'fixture',
+          'provider': 'prop data',
+          'public_source_id': '123',
+          'image_total': 0,
+        });
+        DesktopImageRun? result;
+        await runs.process(
+          reader: reader,
+          feed: item.feed,
+          record: stale,
+          config: ProcessingConfig.defaults(1),
+          paused: () => false,
+          onChanged: (r) => result = r,
+          automaticRetry: true,
+        );
+        expect(result!.status, 'Waiting');
+        expect(result!.expected, 5);
+        expect((await runs.recoveryEntries()).single.nextAttemptAt, isNotNull);
       },
     );
     test(
