@@ -82,7 +82,11 @@ A small random delay prevents multiple PCs retrying together.
 A longer server Retry-After takes precedence. Sign-out and app shutdown cancel
 scheduled uploads. Invalid manifests, rejected variants, and expired sessions
 stop for intervention rather than repeating the same invalid request. Safe API
-reads and original downloads retry transient failures up to two times.
+reads retry transient failures once. Original downloads get one retry, then
+the failed image is skipped while later images continue. Permanent source
+rejections (too large, access denied, missing or unsupported image) skip immediately.
+Successful images from a partially failed listing can still enter the sync pool.
+Skipped image reasons remain visible in Bucket after successful images publish.
 
 An upload is committed locally only after the API confirms the archive digest,
 all expected media IDs and databaseCommitted. Retries preserve media IDs; the
@@ -109,7 +113,7 @@ or uncommitted outputs plus cached originals reach 1 GiB. Backlog admission
 resumes below 75% of that limit. Publication continues while admission is paused.
 
 Temporary processing failures are scheduled in SQLite with source descriptors,
-backoff and a maximum of five failed processing attempts. Paused recovery stays
+backoff and one automatic processing retry. Paused recovery stays
 paused across restarts. Sign-in resumes previously scheduled recovery when it
 has not been paused; Start admits new feed work. Bad encodings and exhausted
 retries appear under Needs attention. Retry work uses the same local processing
@@ -152,7 +156,7 @@ Bucket view; its retry cards show waiting times separately from the active job. 
 download/encoding stage, saved-image progress and last result. Sync History tracks
 publication; Logs records recovery starts and results. Jobs without enough source
 identifiers must be reopened from Media. Transient failures retry with backoff and
-stop after five failures, when the listing returns to needs attention.
+stop after one retry, when the listing returns to needs attention.
 
 Neon shares completed publication history and committed-media receipts. Unfinished
 jobs and absolute filesystem paths stay on their originating device. An older
@@ -173,3 +177,7 @@ finishes before failures are saved or the encoder is closed. Source reads and
 encoding durations appear on the Bucket card. Download API limits (30 originals
 per minute, two concurrent server downloads) still apply independently of CPU
 mode; raising CPU usage cannot speed up a server/network wait.
+
+Source failures now distinguish provider HTTP status, timeout, unsupported type
+and exact size-limit rejection. Existing queues that already used their one retry
+are stopped on upgrade; Retry now explicitly starts a new manual attempt budget.

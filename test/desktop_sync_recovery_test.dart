@@ -244,6 +244,30 @@ void main() {
     expect(await f.runs.countUploadImages(), 5);
   });
 
+  test('publishing healthy images preserves skipped-image reasons for later manual action', () async {
+    final f = await fixture(1);
+    final key = '0' * 64;
+    final id = 'media_${'0' * 32}';
+    await (await f.db.database).update(
+      'desktop_image_runs',
+      {
+        'expected': 2,
+        'error': 'Skipped images: Image 2: source image exceeds 25 MiB. Retry manually later.',
+      },
+      where: 'key=?',
+      whereArgs: [key],
+    );
+    expect(await f.runs.countUploadImages(verifiedOnly: true), 1);
+    await f.runs.saveArchiveCommit({
+      key: [id],
+    }, 'fixture-receipt');
+    expect(await f.runs.countUploadImages(), 0);
+    final entry = (await f.runs.recoveryEntries()).single;
+    expect(entry.run.status, 'Synced to production');
+    expect(entry.run.error, contains('Image 2'));
+    expect(entry.nextAttemptAt, isNull);
+  });
+
   test('server Retry-After is respected and sign-out cancels retry', () async {
     final f = await fixture(5);
     final publisher = _Publisher(

@@ -36,6 +36,12 @@ import 'package:media_service_app/services/zip_service.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 class _ConcurrentMediaFixture extends _MediaReportFixture {
+  @override
+  Future<List<int>> pendingSlots(
+    MediaFeed feed,
+    MediaReportRecord record, {
+    void Function(String)? onStatus,
+  }) async => [0, 1, 2];
   final gate = Completer<void>();
   int active = 0;
   int maximumActive = 0;
@@ -430,7 +436,7 @@ void main() {
         'external_id': 'fixture',
         'provider': 'prop data',
         'public_source_id': '123',
-        'image_total': 2,
+        'image_total': 3,
       });
       final high = ProcessingConfig.defaults(8).copyWith(
         performanceMode: PerformanceMode.high,
@@ -454,9 +460,11 @@ void main() {
       );
       expect(reader.maximumActive, 2);
       expect(reader.active, 0);
-      expect(result!.status, 'Retry needed');
-      expect(result!.completed, 1);
+      expect(result!.status, 'Processed locally');
+      expect(result!.error, contains('Skipped images:'));
+      expect(result!.completed, 2);
       final checkpoint = result!.mediaId('0');
+      await runs.enqueueRecovery((await runs.recoveryEntries()).single);
       reader.failSecond = false;
       await runs.process(
         reader: reader,
@@ -468,10 +476,10 @@ void main() {
         automaticRetry: true,
       );
       expect(result!.status, 'Processed locally');
-      expect(result!.completed, 2);
+      expect(result!.completed, 3);
       expect(result!.mediaId('0'), checkpoint);
       expect(result!.outputs['1']!.first['sourceReadMs'], isNonNegative);
-      for (final slot in ['0', '1']) {
+      for (final slot in ['0', '1', '2']) {
         for (final variant in result!.variants(slot)) {
           expect(await File(variant.path).exists(), isTrue);
         }

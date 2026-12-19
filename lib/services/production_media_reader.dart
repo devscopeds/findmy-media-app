@@ -147,6 +147,50 @@ class ArchiveListingConflict extends ProductionMediaException {
 }
 
 class ProductionMediaReader {
+  static ProductionMediaException? sourceFailure(Map data) {
+    final code = data['code'];
+    final messages = <String, String>{
+      'MEDIA_SOURCE_TOO_LARGE':
+          'The source image exceeds the 25 MiB download limit.',
+      'MEDIA_SOURCE_UNSUPPORTED':
+          'The provider returned an unsupported image type.',
+      'MEDIA_SOURCE_NOT_FOUND':
+          'The original image link no longer exists at the provider.',
+      'MEDIA_SOURCE_ACCESS_DENIED':
+          'The provider denied access to the original image (HTTP ${data['upstreamStatus'] is int ? data['upstreamStatus'] : 403}).',
+      'MEDIA_SOURCE_REDIRECT': 'The source link redirects instead of returning a downloadable image.',
+      'MEDIA_SOURCE_HTTP_ERROR':
+          'The provider did not return a downloadable image.',
+      'MEDIA_SOURCE_URL_INVALID':
+          'The source image URL is invalid or is not a public HTTPS address.',
+      'MEDIA_SOURCE_UNAVAILABLE':
+          'The source image provider is temporarily unavailable.',
+      'MEDIA_SOURCE_TIMEOUT': 'The source image provider timed out.',
+      'MEDIA_SOURCE_DNS': 'The source image hostname could not be resolved.',
+      'MEDIA_SOURCE_RATE_LIMITED':
+          'The provider is rate limiting image downloads.',
+      'MEDIA_ORIGINAL_LOOKUP_FAILED':
+          'The API could not read the listing source records.',
+    };
+    var message = messages[code];
+    if (message == null) return null;
+    if (code == 'MEDIA_SOURCE_TOO_LARGE' &&
+        data['sourceBytes'] is num &&
+        data['maxBytes'] is num) {
+      message =
+          'The source image is ${(data['sourceBytes'] / (1024 * 1024)).toStringAsFixed(1)} MiB; the download limit is ${(data['maxBytes'] / (1024 * 1024)).toStringAsFixed(0)} MiB.';
+    }
+    return ProductionMediaException(
+      message,
+      retryable: const {
+        'MEDIA_SOURCE_UNAVAILABLE',
+        'MEDIA_SOURCE_TIMEOUT',
+        'MEDIA_SOURCE_RATE_LIMITED',
+        'MEDIA_ORIGINAL_LOOKUP_FAILED',
+      }.contains(code),
+    );
+  }
+
   ProductionMediaReader({HttpClient? client, MediaSessionStorage? storage})
     : _client = client ?? HttpClient(),
       _storage = storage ?? const MediaSessionStorage() {
@@ -361,6 +405,7 @@ class ProductionMediaReader {
     final result = await _request(
       _originalPath(feed, record),
       onStatus: onStatus,
+      retryReads: false,
     );
     return (result['slots'] as List).cast<int>();
   }
@@ -431,12 +476,12 @@ class ProductionMediaReader {
       try {
         return await operation();
       } on ProductionMediaException catch (error) {
-        if (!enabled || !error.retryable || attempt >= 2) rethrow;
+        if (!enabled || !error.retryable || attempt >= 1) rethrow;
         serverDelay = error.retryAfter;
       } on IOException {
-        if (!enabled || attempt >= 2) rethrow;
+        if (!enabled || attempt >= 1) rethrow;
       } on TimeoutException {
-        if (!enabled || attempt >= 2) rethrow;
+        if (!enabled || attempt >= 1) rethrow;
       }
       final delay = serverDelay ?? Duration(seconds: 5 * (attempt + 1));
       // Leave long throttles to the caller rather than silently retrying early.
@@ -448,10 +493,10 @@ class ProductionMediaReader {
         );
       }
       onStatus?.call(
-        'API request interrupted. Waiting ${delay.inSeconds}s before request attempt ${attempt + 2}/3.',
+        'Request failed. Retrying once in ${delay.inSeconds}s; if it fails again this image will be skipped.',
       );
       await Future<void>.delayed(delay);
-      onStatus?.call('Retrying API request: attempt ${attempt + 2}/3');
+      onStatus?.call('Retrying image request once (final attempt)');
     }
   }
 
@@ -461,11 +506,12 @@ class ProductionMediaReader {
     String method = 'GET',
     Map<String, Object>? payload,
     void Function(String)? onStatus,
+    bool retryReads = true,
   }) async {
     final bytes = await _readWithRetry(
       () =>
           _responseBytes(path, login: login, method: method, payload: payload),
-      enabled: login == null && method == 'GET',
+      enabled: retryReads && login == null && method == 'GET',
       onStatus: onStatus,
     );
     if (method == 'DELETE' && bytes.isEmpty) return {};
@@ -584,6 +630,8 @@ class ProductionMediaReader {
           throw ArchiveListingConflict(ids.cast<String>().toSet());
         }
       }
+      final sourceError = sourceFailure(errorData);
+      if (sourceError != null) throw sourceError;
       if (response.statusCode == 503 &&
           (errorData['code'] == 'MEDIA_DESKTOP_DISABLED' ||
               errorData['code'] == 'MEDIA_PUBLISH_DISABLED')) {
@@ -599,7 +647,9 @@ class ProductionMediaReader {
           response.statusCode == 429 ||
           response.statusCode >= 500) {
         throw ProductionMediaException(
-          'The Media API is temporarily unavailable (HTTP ${response.statusCode}).',
+          binary
+              ? 'The API could not fetch the source image (HTTP ${response.statusCode}). The server did not provide a specific reason.'
+              : 'The Media API is temporarily unavailable (HTTP ${response.statusCode}).',
           retryable: true,
           retryAfter: retryAfter,
         );

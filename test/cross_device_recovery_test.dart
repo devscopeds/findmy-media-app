@@ -384,7 +384,7 @@ void main() {
       () async {
         reader.ready = 0;
         await seed('Waiting');
-        for (var n = 0; n < 5; n++) {
+        for (var n = 0; n < 2; n++) {
           await runs.process(
             reader: reader,
             feed: item.feed,
@@ -396,7 +396,7 @@ void main() {
           );
         }
         final entry = (await runs.recoveryEntries()).single;
-        expect(entry.attempts, 5);
+        expect(entry.attempts, 2);
         expect(entry.nextAttemptAt, isNull);
         expect(entry.run.expected, 5);
         expect(

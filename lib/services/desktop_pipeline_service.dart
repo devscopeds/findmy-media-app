@@ -190,6 +190,7 @@ class DesktopPipelineService extends ChangeNotifier {
   Future<int> retryFailed({String? key}) async {
     if (queueingRecovery ||
         retryWorking ||
+        pool.syncing ||
         foregroundRunning ||
         _reader == null) {
       return 0;

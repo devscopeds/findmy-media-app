@@ -122,7 +122,7 @@ void main() {
   );
 
   test(
-    'processing retries survive reopening SQLite and stop after five failures',
+    'processing retries survive reopening SQLite and stop after one retry',
     () async {
       final root = await Directory.systemTemp.createTemp('pipeline-retry-');
       final workspace = WorkspaceManager(customRootPath: root.path);
@@ -160,7 +160,7 @@ void main() {
         now: DateTime.now().add(const Duration(days: 1)),
       );
       expect(due.single.record.sourceId, 'fixture');
-      for (var n = 1; n < 5; n++) {
+      for (var n = 1; n < 2; n++) {
         await runs.scheduleProcessingRetry(item, 'Still unavailable');
       }
       expect(

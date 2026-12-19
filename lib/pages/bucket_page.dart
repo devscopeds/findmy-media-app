@@ -206,7 +206,7 @@ class BucketPage extends StatelessWidget {
                               style: theme.textTheme.small,
                             ),
                             Text(
-                              'Listing ${entry.run.listingId} · ${entry.attempts}/5 failed attempts',
+                              'Listing ${entry.run.listingId} · ${entry.run.error?.startsWith('Skipped images:') == true ? 'Skipped; retry manually later' : '${entry.attempts.clamp(0, 2)}/2 processing attempts'}',
                             ),
                             Text(entry.reason, style: theme.textTheme.muted),
                             Text(
@@ -325,6 +325,7 @@ class _BucketItemCard extends StatelessWidget {
             _ProcessingSlotRow(
               slotLabel: '${expected - completed} images remaining',
               provider: record.provider,
+              stage: item.stage,
             ),
           ],
           for (final entry in slotEntries) ...[
@@ -405,10 +406,15 @@ class _EncodedSlotRow extends StatelessWidget {
 }
 
 class _ProcessingSlotRow extends StatelessWidget {
-  const _ProcessingSlotRow({required this.slotLabel, required this.provider});
+  const _ProcessingSlotRow({
+    required this.slotLabel,
+    required this.provider,
+    this.stage,
+  });
 
   final String slotLabel;
   final String provider;
+  final String? stage;
 
   @override
   Widget build(BuildContext context) {
@@ -458,7 +464,12 @@ class _ProcessingSlotRow extends StatelessWidget {
                   ),
                 ),
                 Text(provider, style: theme.textTheme.small),
-                Text('Encoding...', style: theme.textTheme.muted),
+                Text(
+                  stage?.startsWith('Encoding') == true
+                      ? 'Encoding…'
+                      : 'Waiting for source image…',
+                  style: theme.textTheme.muted,
+                ),
               ],
             ),
           ),

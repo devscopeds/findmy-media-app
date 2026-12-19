@@ -59,7 +59,9 @@ class DesktopImageRun {
   final String sourceId;
 
   bool get isProcessed =>
-      status == 'Processed locally' || status == 'Synced to production';
+      status == 'Processed locally' ||
+      status == 'Synced to production' ||
+      status == 'Skipped images';
 
   int get completed => outputs.length;
 
@@ -92,13 +94,15 @@ class DesktopImageRuns {
   Future<bool> Function(bool Function() cancelled)? waitForCapacity;
 
   Future<List<RecoveryEntry>> recoveryEntries() async {
+    await enforceRetryBudget();
     final rows = await (await database.database).rawQuery(
       '''
       SELECT r.*, q.candidate AS retry_candidate, q.attempts AS retry_attempts,
         q.next_attempt_at AS retry_at, q.error AS retry_error
       FROM desktop_image_runs r LEFT JOIN desktop_processing_retries q
         ON q.key=r.key AND q.origin=r.origin
-      WHERE r.origin=? AND (r.status IN ('Retry needed','Waiting','Paused')
+      WHERE r.origin=? AND (r.status IN ('Retry needed','Waiting','Paused','Skipped images')
+        OR (r.status IN ('Processed locally','Synced to production') AND r.error IS NOT NULL)
         OR (r.status='Pending' AND (q.key IS NOT NULL OR r.outputs <> '{}'))
         OR r.status='Processing')
       ORDER BY CASE WHEN q.next_attempt_at IS NOT NULL THEN 0 ELSE 1 END,
@@ -192,7 +196,7 @@ class DesktopImageRuns {
           if (foreign) 'outputs': '{}',
           if (foreign) 'media_ids': '{}',
         },
-        where: "origin=? AND key=? AND status IN ('Retry needed','Waiting','Paused','Pending','Processing')",
+        where: "origin=? AND key=? AND (status IN ('Retry needed','Waiting','Paused','Pending','Processing','Skipped images') OR (status IN ('Processed locally','Synced to production') AND error IS NOT NULL))",
         whereArgs: [ProductionMediaReader.origin, entry.run.key],
       );
       if (updated != 1) {
@@ -247,7 +251,7 @@ class DesktopImageRuns {
       'origin': ProductionMediaReader.origin,
       'candidate': jsonEncode(serializeItem(item)),
       'attempts': attempts,
-      'next_attempt_at': retryable && attempts < 5
+      'next_attempt_at': retryable && attempts < 2
           ? DateTime.now().toUtc().add(delay).toIso8601String()
           : null,
       'error': error,
@@ -255,6 +259,7 @@ class DesktopImageRuns {
   }
 
   Future<List<DesktopBatchItem>> dueProcessingRetries({DateTime? now}) async {
+    await enforceRetryBudget();
     final rows = await (await database.database).rawQuery(
       '''
       SELECT q.candidate FROM desktop_processing_retries q
@@ -277,6 +282,16 @@ class DesktopImageRuns {
           );
         }(),
     ];
+  }
+
+  Future<void> enforceRetryBudget() async {
+    await (await database.database).rawUpdate(
+      '''
+      UPDATE desktop_processing_retries SET next_attempt_at=NULL
+      WHERE origin=? AND attempts>=2 AND next_attempt_at IS NOT NULL
+    ''',
+      [ProductionMediaReader.origin],
+    );
   }
 
   Future<({int bytes, DateTime? oldest, int attention, int retrying})>
@@ -655,7 +670,7 @@ class DesktopImageRuns {
         await txn.rawUpdate(
           '''
           UPDATE desktop_image_runs AS r
-          SET status = 'Synced to production', updated_at = ?, error = NULL
+          SET status = 'Synced to production', updated_at = ?
           WHERE r.origin = ? AND r.key = ? AND r.status = 'Processed locally'
             AND NOT EXISTS (
               SELECT 1 FROM json_each(r.outputs) output
@@ -1006,6 +1021,10 @@ class DesktopImageRuns {
         return;
       }
       final needed = slots.toSet();
+      final skipped = <int, String>{};
+      String? skippedReason() => skipped.isEmpty
+          ? null
+          : 'Skipped images: ${skipped.entries.map((e) => 'Image ${e.key + 1}: ${e.value}').join(' | ')}. Retry manually later.';
       outputs.removeWhere((slot, _) => !needed.contains(int.tryParse(slot)));
       expected = needed.length;
       await save('Processing');
@@ -1086,8 +1105,36 @@ class DesktopImageRuns {
         } finally {
           if (await original.exists()) await original.delete();
         }
-        await save('Processing');
+        await save('Processing', skippedReason());
         onImageProcessed?.call();
+      }
+
+      Future<void> processOrSkip(int slot) async {
+        try {
+          await processSlot(slot);
+        } on LocalCapacityPaused {
+          rethrow;
+        } on ProductionMediaException catch (error) {
+          if (error.needsSignIn) rethrow;
+          skipped[slot] = error.message;
+        } on SocketException {
+          skipped[slot] =
+              'The source connection was lost after the final attempt';
+        } on TimeoutException {
+          skipped[slot] =
+              'The source download timed out after the final attempt';
+        } on HttpException {
+          skipped[slot] =
+              'The source download was interrupted after the final attempt';
+        } on FormatException catch (error) {
+          skipped[slot] = error.message;
+        }
+        if (skipped.containsKey(slot)) {
+          onStage?.call(
+            'Skipped source image ${slot + 1}: ${skipped[slot]}. Continuing with other images.',
+          );
+          await save('Processing', skippedReason());
+        }
       }
 
       final work = needed.toList();
@@ -1099,10 +1146,15 @@ class DesktopImageRuns {
         // Wait for every in-flight image before persisting a failure or disposing libvips.
         await Future.wait([
           for (final slot in work.skip(start).take(config.imageConcurrency))
-            processSlot(slot),
+            processOrSkip(slot),
         ], eagerError: false);
       }
-      await save('Processed locally');
+      await save(
+        outputs.isEmpty && skipped.isNotEmpty
+            ? 'Skipped images'
+            : 'Processed locally',
+        skippedReason(),
+      );
       await clearProcessingRetry(key);
     } on LocalCapacityPaused {
       await save('Paused');
